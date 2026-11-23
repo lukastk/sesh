@@ -59,7 +59,7 @@ it into thinking a daemon still exists (H93).
 
 If a manual relaunch is required on Termux, the established exception is
 `setsid nohup ~/.local/bin/sesh daemon run` with `SESH_HOME=~/.sesh`,
-`SESH_MACHINE=termux`, `SESH_TMUX_SOCKET=sesh`, `SESH_MASTER_SOCKET=sesh-master`.
+`SESH_MACHINE=<the phone's machine name, e.g. pixel9>`, `SESH_TMUX_SOCKET=sesh`, `SESH_MASTER_SOCKET=sesh-master`.
 Redirect logs into `$HOME` (not unwritable `/tmp`), detach, then verify health and
 those four environment values. Do not apply this recipe to supervised machines.
 See H121 for the newer explicit-PID/fresh-login deploy evidence and the archived

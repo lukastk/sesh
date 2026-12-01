@@ -25,9 +25,13 @@ the myvault pad "Herdr vs sesh - migration assessment".
    single-window swap-pane cockpit (zero artifacts + single state, but rewrites
    master nav/markers/mastermaint — a deliberate later project).
 3. **Refresh: accept active mesh cadence on desktop cockpits** (they run active or
-   hooks-pinned anyway); the termux cockpit simply doesn't spawn a sidebar (mobile
-   data — the H44 rationing stays intact). Poll stays the TUI's normal 3s +
-   post-action reconciles; schema 45's keypress optimism + nudge apply unchanged.
+   hooks-pinned anyway). On the phone the sidebar appears only when the window is
+   wide enough for one (fold open; cutoff in myrig's `sidebar-width.sh`, 120 cols,
+   a half-width sidebar). A narrow phone spawns none, so the mobile-data rationing
+   (H44) holds there. Poll stays the TUI's normal 3s + post-action reconciles;
+   schema 45's keypress optimism + nudge apply unchanged. OPEN: a wide phone
+   sidebar polls at the desktop cadence over mobile data. Measure the cost before
+   deciding whether the phone needs a slower poll.
 4. **Content: the plain thread list** (the existing tree, narrow name-only column
    preset — the state gutter already carries head/busy/flag/attachment). The
    existing Tab view cycle (active / on hold / archived / all / custom

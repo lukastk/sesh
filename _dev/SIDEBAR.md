@@ -29,9 +29,19 @@ the myvault pad "Herdr vs sesh - migration assessment".
    wide enough for one (fold open; cutoff in myrig's `sidebar-width.sh`, 120 cols,
    a half-width sidebar). A narrow phone spawns none, so the mobile-data rationing
    (H44) holds there. Poll stays the TUI's normal 3s + post-action reconciles;
-   schema 45's keypress optimism + nudge apply unchanged. OPEN: a wide phone
-   sidebar polls at the desktop cadence over mobile data. Measure the cost before
-   deciding whether the phone needs a slower poll.
+   schema 45's keypress optimism + nudge apply unchanged. COST (measured 2026-12-01
+   from pixel11 against live peers, application bytes per round): a quiet peer's
+   `GET /v1/snapshot?since=<generation>` round is ~200 B request + ~110 B headers +
+   ~125 B body (macstudio, ideapad) ≈ 440 B. The sidebar keeps the mesh at its
+   1 s active cadence (meshActiveWindow, TUI polls ~3 s), so per quiet peer that is
+   3,600 rounds/h ≈ 1.6 MB/h, against 60 rounds/h ≈ 26 KB/h at the 60 s idle_interval.
+   A busy peer's delta grows to ~2.4–3.2 KB a round (mymain, while its threads ran),
+   so ~11 MB/h at 1 s. With 4 quiet peers + 1 busy, the phone sidebar costs ~15–17 MB/h
+   of mobile data on the wire-application level, around 8 MB/h more than idle; 5 peers
+   and TCP/TLS/tailnet framing (not measured) add on top. The sidebar runs whenever the
+   cockpit session lives (the wake lock keeps it alive), not only when the screen is
+   on. Options: a slower phone-only sidebar cadence, or the sidebar polling the local
+   daemon but not holding the mesh at 1 s. Both are policy for Lukas to pick.
 4. **Content: the plain thread list** (the existing tree, narrow name-only column
    preset — the state gutter already carries head/busy/flag/attachment). The
    existing Tab view cycle (active / on hold / archived / all / custom

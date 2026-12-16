@@ -56,7 +56,11 @@ Read only the reference for the task, not the whole manual.
   backstops a thread sets for itself: when the work lands early, archive the
   backstop. Archiving a THREAD archives the active message schedules aimed at it.
 - **Route for real:** `--machine <m>` uses SSH or peer HTTP, not a cosmetic field;
-  HTTP routing needs the local daemon. Check owner/reachability with `mesh`/`info`.
+  HTTP routing needs the local daemon. Check owner/reachability with `mesh`/`info`;
+  `thread find <id-or-prefix>` names the owning machine from the local mesh cache.
+  A `thread <verb> --id X` without `--machine` runs on the owner when X is not local
+  and names exactly one thread on exactly one other machine; a local match wins,
+  ambiguity is refused, and positional ids (`thread resume <id>`) are not routed.
   The TCP API never exposes generic `/v1/route`. Cross-peer browser operations require
   explicit `[browser_hub]` opt-in plus a trusted HTTP-peer allowlist; otherwise browser
   endpoints are local-owner-only. Browser Fetch access additionally requires an exact
@@ -74,7 +78,10 @@ Read only the reference for the task, not the whole manual.
   socket directory, no paste fallback for either.
   Claude/Codex/shell pastes use the viewer-typing guard (60s default): defer/wait/
   skip, bounded, never paste on expiry. `--respect-typing 0` intentionally bypasses
-  it; do not casually disable it. Deferred queues are lost on daemon restart.
+  it; do not casually disable it. A held paste that fails (deadline or daemon
+  restart) keeps its text as an undelivered message and flags the thread:
+  `thread queue --id <id>` lists it, `--resend <seq>` retries through the guard,
+  `--drop-undelivered <seq>` discards it.
 - **Live rig:** never hand-restart supervised production daemons; use
   `supervisorctl restart sesh-daemon` when authorized, preserving service env/API.
   Termux is the explicit-PID/fresh-login exception; read the fleet reference first.
@@ -95,6 +102,7 @@ Replace `<…>` placeholders; creation/sending/lifecycle commands mutate real wo
 
 ```sh
 sesh thread list --all-machines --json
+sesh thread find <id-or-prefix>                       # which machine owns it (mesh cache)
 sesh info <id> --json
 sesh thread capture --id <id> --lines 80
 sesh tail <id> -n 50
@@ -105,7 +113,7 @@ sesh thread resume --id <id>
 sesh thread send --id <id> --text 'Continue the approved task' --wait --timeout 5m
 sesh thread send-headless --id <id> --text 'Summarize'   # idle thread, no pane (strict: refuses while busy)
 sesh thread send --id <id> --text 'Also check X'         # headless thread: a turn now, or queued behind one in flight
-sesh thread queue --id <id>                              # queued messages for a headless thread
+sesh thread queue --id <id>                              # headless queue + undelivered pane messages (--resend/--drop-undelivered <seq>)
 sesh thread command --id <pi-id> --text '/compact retain the plan' --timeout 5m
 sesh thread command --id <pi-id> --request-id <uuid> --timeout 5m  # poll, no resend
 sesh subscribe <child-id> --from "$TID"                # completed turns into parent

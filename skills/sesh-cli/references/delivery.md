@@ -20,6 +20,7 @@ sesh thread send-headless --id <id> --text 'quick check' --model anthropic/claud
 sesh thread send --id <id> --text 'and also this'          # headless thread mid-turn: QUEUED, runs as its next turn
 sesh thread queue --id <id>                                # list queued messages in delivery order (working=…)
 sesh thread queue --id <id> --drop <seq>                   # drop one without delivering it
+sesh thread queue --id <id> --resend <seq>                 # retry an UNDELIVERED pane message through the typing guard
 sesh thread headless-reply --id <id> --json                # poll a headless turn's result
 sesh await <id> --timeout 5m                               # block until a turn finishes (mesh-aware); non-zero if its headless turn failed
 sesh delegate --agent pi 'summarize this repo'             # spawn worker → ask → reply → archive
@@ -72,8 +73,7 @@ thread is flagged),
 the default under `--wait`), or **`skip`** (refuse with a non-zero exit, queue
 nothing — for periodic senders). `--respect-typing <dur>` overrides the window
 per call (`0` = paste now regardless), `--typing-deadline <dur>` the bound. A
-detached session (nobody viewing) is quiet by definition. Held deliveries live
-in daemon memory: a daemon restart drops them, loudly in its log. NB tmux counts
+detached session (nobody viewing) is quiet by definition. NB tmux counts
 ANY key as input — PgUp while reading holds the guard like typing does.
 
 **The blocked guard (checked first, no bypass).** A terminal agent the hooks

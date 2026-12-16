@@ -239,7 +239,7 @@ does not wrap can be driven straight against the tmux server.`,
 		examples: []string{"sesh thread status --id 1a2b3c4d --json"},
 	},
 	"thread send": {
-		summary: "send to a live headed conversation: Pi uses RPC steering without touching the editor; other agents use guarded terminal paste",
+		summary: "send to a thread: a live headed Pi conversation takes RPC steering without touching the editor; other headed agents get a guarded terminal paste; a headless thread takes the message as a turn (queued behind a turn in flight)",
 		long: `Pi text is LITERAL, including a leading slash: use thread command for commands.
 Pi RPC acknowledgement means submitted, not model completion. Missing/broken RPC
 fails loudly; no terminal fallback and no automatic retry. Pi bypasses typing guards.
@@ -885,12 +885,12 @@ OWN pane and environment and answer confidently about a different machine.`,
 		examples: []string{"echo '{\"hook_event_name\":\"SessionStart\"}' | sesh env hook"},
 	},
 	"idle-stop": {
-		summary:  "automatic stopping of idle threads: each daemon stops its own headful AGENT threads once idle longer than [idle_stop] after (or the thread's own override). Stop = `thread stop`: the pane dies, the record, flags, archive state and holds stay, `thread resume` brings it back. Busy threads (including background work), shells and threads with pending in-session wake-ups are never stopped",
+		summary:  "automatic stopping of idle threads: each daemon stops its own headful AGENT threads once idle longer than [idle_stop] after (or the thread's own override; a flagged thread without one uses [idle_stop] flagged_after when set). Stop = `thread stop`: the pane dies, the record, flags, archive state and holds stay, `thread resume` brings it back. Busy threads (including background work), shells and threads with pending in-session wake-ups are never stopped",
 		usage:    "sesh idle-stop <set|preview>",
 		examples: []string{"sesh idle-stop preview", "sesh idle-stop set --never --id 1a2b3c4d"},
 	},
 	"idle-stop set": {
-		summary:  "set a thread's own idle-stop override: --never exempts it, --after <duration> replaces the machine's limit for it (and applies even where the machine has none), --inherit drops the override; current thread inferred when no --id",
+		summary:  "set a thread's own idle-stop override: --never exempts it, --after <duration> replaces the machine's limit for it (and applies even where the machine has none), --inherit drops the override (the thread then uses the machine limit: [idle_stop] flagged_after while it is flagged, when set, otherwise after); current thread inferred when no --id",
 		usage:    "sesh idle-stop set (--never|--after <duration>|--inherit) [--id <id>] [--machine <m>]",
 		examples: []string{"sesh idle-stop set --never", "sesh idle-stop set --after 72h --id 1a2b3c4d", "sesh idle-stop set --inherit --id 1a2b3c4d"},
 	},

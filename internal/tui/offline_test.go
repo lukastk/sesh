@@ -71,7 +71,7 @@ func TestRequiresReachableOwnerCoversActions(t *testing.T) {
 		// goto-uuid only moves the cursor (and the view) — it never touches an owner,
 		// and gating it would refuse a jump AWAY from an offline machine's row.
 		"goto-uuid",
-		"toggle-width-cap", "toggle-offline", "uuid", "details", "refresh", "help",
+		"toggle-width-cap", "toggle-offline", "toggle-machine-status", "uuid", "details", "refresh", "help",
 		"dismiss", "quit",
 		// undo-archive routes, but its target comes from the undo STACK, not the
 		// selection — the selection-keyed gate would check the WRONG machine. It

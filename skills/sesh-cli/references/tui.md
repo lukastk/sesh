@@ -165,6 +165,10 @@ fork             copy the selected thread into a new HEADLESS thread (same conve
                  anything — enter the copy to continue; the source is untouched.
 delete           delete the record (asks y/n)
 toggle-offline   show / hide the threads of OFFLINE mesh machines (hidden by default)
+toggle-machine-status
+                 show / hide the per-machine sync lines under the header ("synced Ns ago",
+                 or the OFFLINE line with its hidden-thread count). Hidden by default; the
+                 toggle is per-session and has no default key
 dismiss          clear the ✗ error / note lines (esc/q do this in sidebar mode)
 ```
 

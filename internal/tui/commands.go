@@ -98,6 +98,7 @@ var commands = []Command{
 	{ID: "uuid", Desc: "show the full UUID (c copies)", Keys: []string{"y"}},
 	{ID: "notify", Desc: "toggle notifications", Keys: []string{"n"}},
 	{ID: "toggle-offline", Desc: "show / hide offline machines"},
+	{ID: "toggle-machine-status", Desc: "show / hide per-machine sync status lines"},
 	{ID: "refresh", Desc: "force refresh", Keys: []string{"R"}},
 	{ID: "help", Desc: "keymap help", Keys: []string{"?"}},
 	{ID: "dismiss", Desc: "dismiss the message line"},

@@ -373,6 +373,11 @@ type Model struct {
 	// grid to threads you can actually act on. The OFFLINE footer line still shows the
 	// machine exists (and how many threads are hidden), so nothing silently vanishes.
 	hideOffline bool
+	// showMachineStatus (default false; the toggle-machine-status command flips it): draw
+	// one freshness line per peer under the column header ("synced Ns ago", or the OFFLINE
+	// line with its hidden-thread count). Off by default to keep the footer quiet; the
+	// peers' threads and the hideOffline rule are unaffected by this flag.
+	showMachineStatus bool
 
 	// Line-prompt input mode (rename / tag-add). While prompting, ordinary keys
 	// edit the input; Enter submits, Esc cancels. promptCursor is the insertion
@@ -2616,6 +2621,10 @@ func (m Model) runCommand(id string) (tea.Model, tea.Cmd) {
 		m.hideOffline = !m.hideOffline
 		m.cursor = 0
 		return m, m.fetch()
+	case "toggle-machine-status":
+		// Show or hide the per-peer freshness lines under the header. Purely presentational:
+		// no refetch, and the row set (and so the cursor) does not change.
+		m.showMachineStatus = !m.showMachineStatus
 	case "notify":
 		cmd := m.notifySelected()
 		return m, cmd
@@ -4612,18 +4621,23 @@ func (m Model) viewFrame() string {
 	// that are offline. When hidden (the default), the OFFLINE line reports how many
 	// last-known threads are tucked away + the `o` toggle to reveal them, so nothing
 	// silently disappears; when shown, its threads are listed above (dimmed context).
-	for _, mv := range m.machines {
-		if mv.Self {
-			continue
-		}
-		age := m.fetchedAt - mv.SyncedAtUnix
-		switch {
-		case mv.Reachable:
-			b.WriteString(styleDim.Render(fmt.Sprintf("  %s · synced %ds ago", mv.Machine, age)) + "\n")
-		case m.hideOffline:
-			b.WriteString(styleDim.Render(fmt.Sprintf("  ! %s OFFLINE · %d threads hidden · last seen %ds ago · o to show", mv.Machine, len(mv.Threads), age)) + "\n")
-		default:
-			b.WriteString(styleDim.Render(fmt.Sprintf("  ! %s OFFLINE · last seen %ds ago · o to hide", mv.Machine, age)) + "\n")
+	// Hidden by default (showMachineStatus): the status lines are diagnostics, and
+	// toggle-machine-status brings them back. An OFFLINE peer's threads stay hidden
+	// either way; with the lines off, `o` (toggle-offline) is the way to reveal them.
+	if m.showMachineStatus {
+		for _, mv := range m.machines {
+			if mv.Self {
+				continue
+			}
+			age := m.fetchedAt - mv.SyncedAtUnix
+			switch {
+			case mv.Reachable:
+				b.WriteString(styleDim.Render(fmt.Sprintf("  %s · synced %ds ago", mv.Machine, age)) + "\n")
+			case m.hideOffline:
+				b.WriteString(styleDim.Render(fmt.Sprintf("  ! %s OFFLINE · %d threads hidden · last seen %ds ago · o to show", mv.Machine, len(mv.Threads), age)) + "\n")
+			default:
+				b.WriteString(styleDim.Render(fmt.Sprintf("  ! %s OFFLINE · last seen %ds ago · o to hide", mv.Machine, age)) + "\n")
+			}
 		}
 	}
 	switch {

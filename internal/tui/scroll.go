@@ -88,9 +88,11 @@ func (m *Model) chromeLines() int {
 		n++
 	}
 	n++ // column header
-	for _, mv := range m.machines {
-		if !mv.Self {
-			n++ // per-peer freshness line
+	if m.showMachineStatus {
+		for _, mv := range m.machines {
+			if !mv.Self {
+				n++ // per-peer freshness line
+			}
 		}
 	}
 	// The legend OVERFLOWS (wraps) to the width, so its height is variable — count

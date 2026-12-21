@@ -149,7 +149,7 @@ command line containing the guard's `pgrep -f` pattern can fool that guard.
 
 Only if the normal Termux guard cannot relaunch, its established manual exception
 is `setsid nohup ~/.local/bin/sesh daemon run`, detached with logs under `$HOME`
-(not unwritable `/tmp`), and explicit `SESH_HOME=~/.sesh`, `SESH_MACHINE=<the phone's machine name, e.g. pixel9>`,
+(not unwritable `/tmp`), and explicit `SESH_HOME=~/.sesh`, `SESH_MACHINE=<the phone's machine name, e.g. pixel11>`,
 `SESH_TMUX_SOCKET=sesh`, `SESH_MASTER_SOCKET=sesh-master`. Verify environment and
 health afterwards. Never apply this exception to supervised machines. Never use
 broad process-pattern kills, including when cleaning Codex updater processes.

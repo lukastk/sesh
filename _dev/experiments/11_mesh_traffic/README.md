@@ -47,3 +47,49 @@ The totals are not like for like: how many peers sync at full pace depends on wh
 a TUI or hooks running, and it was one peer before and three after. Per actively
 syncing peer the cost fell about 3.2 times. The after total excludes one connection
 from mymain to its own API (620 B/s, counted on both ends) that was not there before.
+
+## Results: long-polling (#31, commit 1963b81), 2026-12-22
+
+Change-propagation latency, two isolated daemons on one host (`interop.py --latency 20`):
+20 renames per direction, each timed from the rename returning on the owner until the
+other daemon's `/v1/mesh` shows it, read every 5 ms.
+
+| | median | p90 | max |
+|---|---|---|---|
+| polling (schema 78 on both sides) | 710 to 839 ms | 1100 ms | 1232 ms |
+| new build against a schema-78 peer (falls back to polling) | 701 to 709 ms | 1099 ms | 1102 ms |
+| long-polling (schema 79 on both sides) | 158 to 162 ms | 271 to 289 ms | 290 ms |
+
+What is left under long-polling is the owner's own 300 ms maintainer tick.
+
+One quiet peer on the live mesh (macstudio, 68 threads, nothing changing), followed as a
+syncing peer does (`measure.py feed`, gzip negotiated):
+
+| | polling | long-polling (`--wait 25s`) |
+|---|---|---|
+| exchanges | one per second, 501 to 511 B each | one per 25 s, 725 B each |
+| bytes per second | 505 B/s | 29 B/s |
+| bytes per hour | 1.8 MB | 0.10 MB |
+
+The 725 B exchange contains 25 one-byte heartbeats. `measure.py feed` does not count the
+chunk framing around each heartbeat; the kernel counters below do.
+
+mymain's daemon traffic on its API port over 300 s (`measure.py conns`), every machine on
+the same build:
+
+| | before (schema 78 fleet) | after (schema 79 fleet) |
+|---|---|---|
+| mymain's sync of one quiet peer | 614 to 650 B/s (2.2 to 2.3 MB/hour) | 34 to 39 B/s (0.12 to 0.14 MB/hour) |
+| served to a peer that is idling | 12 to 15 B/s | 13 B/s |
+| served to a peer syncing at full pace | 897 B/s | 784 B/s |
+| total | 3096 B/s = 11.1 MB/hour | 815 B/s = 2.9 MB/hour |
+
+mymain itself is never quiet (7 to 10 busy threads, each changing once a second), so a peer
+that syncs it at full pace is answered about once a second either way: that row is what
+changed fields only (#30) reduced, and long-polling leaves it where it was. The "after"
+total includes about a minute in which three peers synced mymain at full pace.
+
+Before either change the same total was 5529 B/s = 19.9 MB/hour.
+
+A daemon restart with requests held: supervisord stopped mymain's daemon in 0.2 s (exit
+status 0) while peers were long-polling it.

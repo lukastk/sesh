@@ -127,6 +127,11 @@ Last recorded open leads (**2026-10-05**, H121; not reverified): Pi symlink-CWD
 transcript lookup (`/tmp` vs `/private/tmp`), two nonreproducing Codex full-run
 failures, and a development SDK bundled audit finding.
 
+Fleet on **2026-12-22**: all six machines (mymain, macstudio, macbook, ideapad, pocket4, pixel11) were deployed
+at `1963b81` (wire schema 79: partial deltas #30 + long-polling #31), each built from its own clean
+`~/mysetup/sesh` checkout and restarted (supervised; pixel11 by its own PID + a fresh login). The paragraph below
+is the older record; where the two disagree this one is newer, and neither replaces checking.
+
 Fleet on **2026-11-15**: mymain, ideapad, macstudio and termux run binary AND daemon `4c7a711`
 (wire schema 69, store schema 32; 69 = `background_busy`, the gutter's ▷; BG column last in myrig `c21b5e5`,
 NOT pulled on ideapad, whose myrig has unpushed local commits) with `[idle_stop] after = "24h"` loaded from myrig

@@ -132,6 +132,12 @@ levers fixed it, all mixed-mesh safe:
   each peer's ETag (in memory; coherent with the STORED payload) and a 304 only touches
   the cache row's `synced_at`/`reachable` (`TouchPeerSnapshot`). Steady-state fetches cost
   headers, not payloads. The ssh transport stays unconditional.
+- **Gzip on the TCP API (#29).** The TCP API gzip-compresses `application/json` responses
+  when the request sends `Accept-Encoding: gzip` (`internal/daemon/gzip.go`). Only JSON is
+  compressed: media, WebSocket upgrades and anything not declared JSON pass through. Thread
+  payloads are highly repetitive, so a full snapshot shrinks several-fold on the wire, which
+  keeps a full fetch inside `meshFetchTimeout` on a slow link. A 304 is never encoded, and the ETag
+  stays the strong validator of the uncompressed payload.
 - **Demand-driven cadence.** Full 1 Hz only while the mesh view is consumed — a
   `GET /v1/mesh` read or an all-machines fan-out within the 60s active window — or when
   `[[hooks]]` are configured (a slow sample would deliver a remote busy→idle edge late;

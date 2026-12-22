@@ -172,7 +172,9 @@ func (d *Daemon) startAPI() error {
 	if d.cfg.APIToken == "" {
 		return fmt.Errorf("daemon: SESH_API_ADDR=%q is set but no SESH_API_TOKEN — refusing to expose an unauthenticated network API", d.cfg.APIAddr)
 	}
-	d.apiSrv = &http.Server{Handler: d.browserCORS(d.tokenAuth(d.cfg.APIToken, d.routes()))}
+	// gzipJSON sits innermost: auth and CORS see the same requests as before, and
+	// only the routes' JSON bodies are compressed (see gzip.go).
+	d.apiSrv = &http.Server{Handler: d.browserCORS(d.tokenAuth(d.cfg.APIToken, gzipJSON(d.routes())))}
 	d.apiStop = make(chan struct{})
 	go d.serveAPIWithRetry()
 	return nil

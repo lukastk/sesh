@@ -105,6 +105,16 @@ archive's “LIVE”, “pending”, or “all green” as today's fleet/test st
   `TestRealCrossHostHTTP` cannot pass as written: it spawns `--headless`, then waits for `Headful`.
   Pre-existing reds, also on b7acffc: `schedule.lifecycle`, `ticket.list-all/remote` (archive gate on a live
   pane), `thread.model/pi` (no google key). Intermittent on both: `model.list/pi`, `schedule.spawn/codex`.
+- **Mesh wire (schema 78/79, #30/#31, [MESH](_dev/MESH.md) data rationing):** a delta sends a held thread as
+  a PATCH (`set`/`unset` of changed fields, only on `partial=1`), merged onto the cached row before anything is
+  stored; a patch without its row means drop the cursor and refetch, never build a row. The sync LONG-POLLS a
+  schema-79 peer (`wait=25s`, only after an answer carrying `X-Sesh-Long-Poll`, only at full cadence): the peer
+  holds the request, sends a newline a second, and that byte is both liveness (8 s of silence = unreachable, so
+  9 s worst case as under polling) and freshness (`synced_at`). Anything between two daemons that BUFFERS a
+  response body breaks it (a held request then looks silent): test taps must stream (`relayStreaming`). The
+  maintainer wakes held requests once per TICK (`announce`), so a test that publishes by hand must call it.
+  `meshSync.longPollWait = 0` turns long-polling off for a test that wants one plain round per `tick()`.
+  Measuring tools and the two-binary interop check: `_dev/experiments/11_mesh_traffic/`.
 - **Config layout (schema 59, 2026-11-02):** `~/.sesh/config.toml` is a SYMLINK to myrig's
   plain `home/.sesh/config.toml` (shared by the fleet); `~/.sesh/config.local.toml` is
   rendered per machine from `config.local.toml.jinja` and OVERLAYS it (tables merge key

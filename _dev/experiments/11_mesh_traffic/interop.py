@@ -12,7 +12,14 @@ field for field. Run it with an old and a new build to prove both directions of 
 mixed-version fleet (old client <-> new server, new client <-> old server); the
 order of the two arguments does not matter. Exits non-zero on any mismatch, and
 prints what each daemon logged about the mesh.
+
+  interop.py --latency <N> <sesh-binary-A> <sesh-binary-B>
+
+additionally measures change-propagation latency in both directions: N renames
+on one daemon, each timed until the other daemon's merged view shows it. The
+daemons share a host, so the figure is the sync's own delay with no network in it.
 """
+import http.client
 import json
 import os
 import shutil
@@ -84,7 +91,65 @@ def converge(a, b, what):
     raise SystemExit("MISMATCH: " + why)
 
 
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("unix")
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.path)
+
+
+def latency(a, b, rounds):
+    """Change-propagation latency: rename a thread on the owner, time until the
+    other daemon's /v1/mesh shows the new name. Read over the unix socket (no
+    process spawn), every 5 ms; that reading is also the demand that keeps the
+    sync at full pace."""
+    for owner, viewer in ((a, b), (b, a)):
+        tid = json.loads(owner.run("thread", "new", "--virtual", "--name", "latency-probe", "--json"))["id"]
+        conn = UnixHTTP(os.path.join(viewer.home, "daemon.sock"))
+
+        def seen():
+            conn.request("GET", "/v1/mesh")
+            mesh = json.loads(conn.getresponse().read())
+            for mv in mesh["machines"]:
+                if mv["machine"] == owner.name:
+                    for th in mv["threads"] or []:
+                        if th["id"] == tid:
+                            return th["name"]
+            return None
+
+        deadline = time.time() + 30
+        while seen() != "latency-probe":
+            if time.time() > deadline:
+                raise SystemExit(f"{viewer.name} never saw {owner.name}'s probe thread")
+            time.sleep(0.05)
+        lags = []
+        for i in range(rounds):
+            # Spread the changes over the sync tick, and leave time for a
+            # long-polling viewer to be holding a request again.
+            time.sleep(1.5 + (i % 7) * 0.13)
+            name = f"probe-{i}"
+            owner.run("thread", "rename", "--id", tid, "--name", name)
+            t0 = time.monotonic()  # the rename is committed on the owner
+            while seen() != name:
+                if time.monotonic() - t0 > 10:
+                    raise SystemExit(f"{viewer.name} never saw rename {i} on {owner.name}")
+                time.sleep(0.005)
+            lags.append(time.monotonic() - t0)
+        lags.sort()
+        print(f"latency, change on {owner.name} ({os.path.basename(owner.bin)}) seen by {viewer.name} "
+              f"({os.path.basename(viewer.bin)}), {rounds} changes: "
+              f"median {lags[len(lags) // 2] * 1000:.0f} ms, mean {sum(lags) / len(lags) * 1000:.0f} ms, "
+              f"p90 {lags[int(len(lags) * 0.9)] * 1000:.0f} ms, max {lags[-1] * 1000:.0f} ms")
+
+
 def main():
+    rounds = 0
+    if len(sys.argv) == 5 and sys.argv[1] == "--latency":
+        rounds = int(sys.argv[2])
+        del sys.argv[1:3]
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     root = tempfile.mkdtemp(prefix="sesh-interop-")
@@ -130,6 +195,8 @@ def main():
             n.run("thread", "flag", "--on", "--id", ids[n.name][3])
         converge(a, b, "a burst of changes")
         print("PASS: both directions replicate identically")
+        if rounds:
+            latency(a, b, rounds)
     finally:
         for n in nodes:
             n.run("daemon", "stop", check=False)

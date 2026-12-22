@@ -26,7 +26,10 @@ type wireExchange struct {
 
 // countingProxy forwards requests to the peer daemon's REAL TCP API and records
 // each response's byte size. It is a measurement tap (like tcpdump), not a mock:
-// both ends are real daemons speaking their real protocol through it.
+// both ends are real daemons speaking their real protocol through it. It passes
+// the response on AS IT ARRIVES (relayStreaming): a long-polled snapshot sends a
+// heartbeat while it is held, and a tap that kept the body back until its end
+// would turn a healthy held request into silence.
 func countingProxy(t *testing.T, target string, mu *sync.Mutex, log *[]wireExchange) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,20 +45,41 @@ func countingProxy(t *testing.T, target string, mu *sync.Mutex, log *[]wireExcha
 			return
 		}
 		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
+		body := relayStreaming(w, resp)
 		mu.Lock()
 		*log = append(*log, wireExchange{at: time.Now(), respBytes: len(body)})
 		mu.Unlock()
-		for k, v := range resp.Header {
-			w.Header()[k] = v
-		}
-		w.WriteHeader(resp.StatusCode)
-		w.Write(body) //nolint:errcheck
 	})
+}
+
+// relayStreaming copies an upstream response to w, flushing every chunk as it
+// arrives, and returns the body bytes it relayed (as transferred).
+func relayStreaming(w http.ResponseWriter, resp *http.Response) []byte {
+	for k, v := range resp.Header {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	var body []byte
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			body = append(body, buf[:n]...)
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return body
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return body
+		}
+	}
 }
 
 // testMeshDeltaSync proves the schema-41 delta sync at the WIRE between two real
@@ -150,12 +174,16 @@ func testMeshDeltaSync(t *testing.T) {
 	seen := len(wire)
 	mu.Unlock()
 	mv1, _ := peerView(t, c, peer.Machine)
-	if !waitUntil(15*time.Second, func() bool {
+	// Since long-polling (schema 79) a quiet round is HELD at the peer and only
+	// completes when its wait runs out, so two completed rounds take most of a
+	// minute rather than two seconds (mesh.long-poll.http asserts that cadence;
+	// this cell asserts what a completed quiet round costs).
+	if !waitUntil(70*time.Second, func() bool {
 		mu.Lock()
 		n := len(wire)
 		mu.Unlock()
 		mv, ok := peerView(t, c, peer.Machine)
-		return n >= seen+3 && ok && mv.SyncedAtUnix > mv1.SyncedAtUnix
+		return n >= seen+2 && ok && mv.SyncedAtUnix > mv1.SyncedAtUnix
 	}) {
 		t.Fatalf("steady-state sync rounds never accumulated / freshness stalled")
 	}

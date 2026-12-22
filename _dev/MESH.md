@@ -29,11 +29,13 @@ Three independent loops, three independent cadences (none blocks another):
 | loop | where | cadence (default, tunable) | job |
 |---|---|---|---|
 | **L1 local maintainer** | every daemon | ~300ms tick | keep *own* threads' full live state fresh (rolling probe) |
-| **L2 mesh sync** | every daemon | ~1s per peer | pull each peer's snapshot into the local cache |
+| **L2 mesh sync** | every daemon | on change (long-poll); ~1s per peer against a pre-79 peer | pull each peer's snapshot into the local cache |
 | **L3 client render** | TUI/CLI/mobile | ~500ms–1s | poll the local daemon's *merged* snapshot (O(1) read) |
 
 Probing happens **once per machine in L1** — never per-query, never per-machine-per-query.
 A remote thread's busy/idle is at most ~L1+L2 (~1.3s) stale; a local thread ~L1 (~300ms).
+Between schema-79 daemons L2 adds about a round trip, not a second: the peer answers
+a waiting request when its L1 tick publishes the change.
 
 ---
 
@@ -175,6 +177,54 @@ levers fixed it, all mixed-mesh safe:
   Opt-in per request, so a pre-78 syncer keeps getting whole rows and a pre-78 owner
   (which ignores the parameter) keeps sending them. Proven at the wire by the
   `mesh.partial-delta.http` cell, in both mixed-version directions.
+- **Long-polling (schema 79, issue #31).** At full cadence the sync asked every peer
+  once a second whether anything had changed; a quiet round cost ~510 B of request and
+  response, nearly all HTTP headers, every second, per peer. Now the question waits AT
+  the peer: `GET /v1/snapshot?since=<cursor>&wait=25s` is held while the cursor's delta
+  is empty and answered the moment it is not (`holdSnapshot`), and the syncer asks
+  again as soon as it is answered (`meshSync.peerLoop`). The pieces:
+  - *Wake-up.* The maintainer closes and replaces a channel (`announce`) at the END of
+    each tick in which its generation advanced. A held request reads that channel
+    before it computes its delta, so no change can fall between the two; and because
+    the announcement is per tick, not per publish, one tick's changes reach a waiter
+    as one delta.
+  - *Heartbeat.* While it holds, the peer sends one newline a second in front of the
+    body (JSON whitespace; `snapshotHeartbeat`). Each one tells the syncer what an
+    empty delta told it once a second under polling: the peer is up and nothing has
+    changed since the cursor. So each one refreshes the peer's `synced_at`
+    (`view.touch`), and the "synced Ns ago" a view shows stays what it was.
+  - *Liveness.* A held request is normal, so a peer's death is read off SILENCE: a
+    held request fails when no byte arrives for `meshFetchTimeout` (8 s), whatever is
+    left of the wait. Worst case from the moment a peer vanishes without closing its
+    connection: one heartbeat interval (its last byte may be that old) + 8 s = **9 s**
+    — polling's own worst case of one tick + the fetch timeout. A peer that closes
+    its connection (a stopped daemon) is noticed at once. A failed round ends the
+    peer's loop: the retries are plain requests on the 1 s tick under the 8 s
+    timeout, exactly as before, and a peer is long-polled again only after a round
+    that reached it.
+  - *Pacing.* Two rounds to one peer never start less than one tick (1 s) apart. A
+    wait that ran out is re-issued at once; a round answered early because something
+    changed is followed by a pause. A busy peer (it changes every second) is thus
+    asked at the rate polling asked it, never faster, and no answer a peer can give
+    produces a tight loop.
+  - *Capability.* Every `/v1/snapshot` answer of a schema-79 daemon carries
+    `X-Sesh-Long-Poll`. The syncer sends `wait` only to a peer whose LAST answer had
+    it, so a pre-79 peer (which would ignore `wait` and answer immediately) is never
+    asked to wait and stays on the tick. A pre-79 syncer never sends `wait`.
+  - *Demand.* Requests are held only at full cadence. While idling the sync makes one
+    plain round per `idle_interval`, as before, and new demand kicks a plain round at
+    once; a request in flight when demand lapses is the last.
+  - *The spare connection.* The daemon's other calls to a peer (the `/v1/route` proxy
+    behind `--machine`, the live fan-out) draw on the same connection pool as the
+    sync and relied on its once-a-second round to leave a warm connection there. A
+    held request keeps its connection busy, so the loop sends one `GET /v1/health`
+    per minute beside it (`keepSpareWarm`) to keep a second one open.
+  - *Bounds.* The peer caps a wait at 60 s and holds at most 64 requests (past that
+    it answers at once). A caller that disconnects frees its handler; a daemon that
+    is stopping answers every held request first, so shutdown does not wait for them.
+  A wire tap between two daemons must pass the response on as it arrives: one that
+  buffers the body turns a healthy held request into 8 s of silence. Proven at the
+  wire by the `mesh.long-poll.http` cell, in both mixed-version directions.
 - ~~**Peer-facing slim.**~~ TRIED AND REVERTED (same day): excluding archived-dead
   threads from the served snapshot made remote archived threads vanish from cached mesh
   views — the phone's archived tab collapsed to a single row. Lukas's verdict, now a
@@ -301,6 +351,8 @@ this is exposure, not re-architecture:
 ## 8. Failure modes (designed-for)
 
 - **Slow/hung peer** — per-peer timeout + concurrent fetches; one peer never stalls L2.
+  A long-polled peer that goes silent is given up after 8 s without a byte (it sends
+  one a second while it holds), so it is marked unreachable within 9 s as before.
 - **Offline peer** — `reachable=0`, last-good `payload` retained → still listed, shown stale.
 - **Daemon restart** — L1 rebuilds from records + first probe; L2 cache reloads from SQLite
   (instant), refreshes on next tick.

@@ -3,11 +3,15 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/lukastk/sesh/internal/api"
 )
@@ -159,7 +163,8 @@ func (c *Client) Snapshot(ctx context.Context) (api.MachineSnapshot, error) {
 // Callers use one mode at a time: the mesh sync sends `since` once it holds a
 // cursor, else `etag`.
 func (c *Client) SnapshotConditional(ctx context.Context, etag, since string) (snap api.MachineSnapshot, newETag string, notModified bool, err error) {
-	return c.SnapshotWith(ctx, SnapshotOptions{ETag: etag, Since: since})
+	res, err := c.SnapshotWith(ctx, SnapshotOptions{ETag: etag, Since: since})
+	return res.Snapshot, res.ETag, res.NotModified, err
 }
 
 // SnapshotOptions selects the conditional form of a GET /v1/snapshot.
@@ -173,41 +178,126 @@ type SnapshotOptions struct {
 	// only when the caller merges patches onto the rows the cursor describes.
 	// An older daemon ignores it and sends whole rows.
 	Partial bool
+	// Wait (with Since) long-polls a schema-79 daemon: when nothing changed
+	// since the cursor it holds the request for up to Wait and answers as soon
+	// as something does. Send it only to a daemon whose previous response had
+	// SnapshotResult.LongPoll set; any other answers at once, every time. The
+	// client must have no overall timeout shorter than the wait (NewRemoteHeld),
+	// and ctx should allow Wait plus the time an answer takes to arrive.
+	Wait time.Duration
+	// IdleTimeout fails the call when NO byte arrives for this long: not the
+	// response headers, not a heartbeat, not the body. A holding daemon sends
+	// a byte every second, so silence means the daemon or the path to it is
+	// gone, long before Wait is over. Zero disables it.
+	IdleTimeout time.Duration
+	// OnAlive is called each time bytes arrive while the request is held: the
+	// daemon is reachable and has reported no change since the cursor as of
+	// now. Called on the calling goroutine.
+	OnAlive func()
 }
 
+// SnapshotResult is one GET /v1/snapshot answer.
+type SnapshotResult struct {
+	Snapshot    api.MachineSnapshot // zero when NotModified
+	ETag        string
+	NotModified bool
+	// LongPoll reports that the daemon honours SnapshotOptions.Wait (it sent
+	// api.LongPollHeader).
+	LongPoll bool
+}
+
+// ErrSnapshotSilent is returned (wrapped) when SnapshotOptions.IdleTimeout
+// expired: the daemon sent nothing for that long.
+var ErrSnapshotSilent = errors.New("no bytes from the daemon")
+
 // SnapshotWith is SnapshotConditional with every option spelled out.
-func (c *Client) SnapshotWith(ctx context.Context, o SnapshotOptions) (snap api.MachineSnapshot, newETag string, notModified bool, err error) {
-	etag := o.ETag
-	u := "http://unix/v1/snapshot"
+func (c *Client) SnapshotWith(ctx context.Context, o SnapshotOptions) (SnapshotResult, error) {
+	var res SnapshotResult
+	q := url.Values{}
 	if o.Since != "" {
-		u += "?since=" + url.QueryEscape(o.Since)
+		q.Set("since", o.Since)
 		if o.Partial {
-			u += "&partial=1"
+			q.Set("partial", "1")
 		}
+		if o.Wait > 0 {
+			q.Set("wait", o.Wait.String())
+		}
+	}
+	u := "http://unix/v1/snapshot"
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	// The idle watchdog: armed now, re-armed by every byte that arrives. When
+	// it fires it cancels the request, which unblocks whichever read is waiting.
+	var silent atomic.Bool
+	alive := func() {}
+	if o.IdleTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		watchdog := time.AfterFunc(o.IdleTimeout, func() {
+			silent.Store(true)
+			cancel()
+		})
+		defer watchdog.Stop()
+		alive = func() { watchdog.Reset(o.IdleTimeout) }
+	}
+	fail := func(err error) (SnapshotResult, error) {
+		if silent.Load() {
+			return SnapshotResult{}, fmt.Errorf("client: snapshot: %w for %v", ErrSnapshotSilent, o.IdleTimeout)
+		}
+		return SnapshotResult{}, err
 	}
 	req, err := c.req(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return snap, "", false, err
+		return res, err
 	}
-	if etag != "" {
-		req.Header.Set("If-None-Match", etag)
+	if o.ETag != "" {
+		req.Header.Set("If-None-Match", o.ETag)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return snap, "", false, err
+		return fail(err)
 	}
 	defer resp.Body.Close()
+	alive() // the headers arrived
+	res.LongPoll = resp.Header.Get(api.LongPollHeader) != ""
 	switch resp.StatusCode {
 	case http.StatusNotModified:
-		return snap, etag, true, nil
+		res.ETag, res.NotModified = o.ETag, true
+		return res, nil
 	case http.StatusOK:
-		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-			return snap, "", false, err
+		body := io.Reader(resp.Body)
+		if o.IdleTimeout > 0 || o.OnAlive != nil {
+			body = &aliveReader{r: resp.Body, alive: func() {
+				alive()
+				if o.OnAlive != nil {
+					o.OnAlive()
+				}
+			}}
 		}
-		return snap, resp.Header.Get("ETag"), false, nil
+		if err := json.NewDecoder(body).Decode(&res.Snapshot); err != nil {
+			return fail(err)
+		}
+		res.ETag = resp.Header.Get("ETag")
+		return res, nil
 	default:
-		return snap, "", false, fmt.Errorf("client: snapshot returned %d", resp.StatusCode)
+		return res, fmt.Errorf("client: snapshot returned %d", resp.StatusCode)
 	}
+}
+
+// aliveReader reports every read that delivered bytes.
+type aliveReader struct {
+	r     io.Reader
+	alive func()
+}
+
+func (a *aliveReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.alive()
+	}
+	return n, err
 }
 
 // Mesh fetches GET /v1/mesh — the merged cross-machine view (this machine's live

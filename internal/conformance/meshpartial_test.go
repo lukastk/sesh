@@ -56,11 +56,7 @@ func recordingProxy(t *testing.T, target string, mu *sync.Mutex, log *[]snapshot
 			return
 		}
 		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
+		body := relayStreaming(w, resp)
 		if r.URL.Path == "/v1/snapshot" && resp.StatusCode == http.StatusOK {
 			plain := body
 			if resp.Header.Get("Content-Encoding") == "gzip" {
@@ -80,11 +76,6 @@ func recordingProxy(t *testing.T, target string, mu *sync.Mutex, log *[]snapshot
 			*log = append(*log, ex)
 			mu.Unlock()
 		}
-		for k, v := range resp.Header {
-			w.Header()[k] = v
-		}
-		w.WriteHeader(resp.StatusCode)
-		w.Write(body) //nolint:errcheck
 	})
 }
 

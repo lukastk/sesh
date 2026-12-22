@@ -503,7 +503,16 @@ package api
 // unchanged, and so is every cursor rule. Opt-in per request: without partial=1 the
 // response is the schema-41 delta, and a daemon that predates 78 ignores the
 // parameter and sends whole rows. Additive; browser envelopes are unchanged.
-const SchemaVersion = 78
+// 79: LONG-POLLING (lukastk/sesh#31). GET /v1/snapshot?since=<cursor>&wait=<duration>
+// holds a request that has nothing to send until the cursor's delta is no longer
+// empty, the wait expires (an empty delta) or the daemon stops, instead of
+// answering at once. While it holds, the response body is preceded by one newline
+// per second (JSON whitespace), which is the caller's proof that the daemon is
+// alive. Every /v1/snapshot response carries the LongPollHeader, which is how a
+// caller knows `wait` will be honoured: a daemon that predates 79 ignores `wait`,
+// answers immediately and sends no such header. Additive; browser envelopes are
+// unchanged.
+const SchemaVersion = 79
 
 // BrowserAPIVersion is the version of the browser seam: the /v1/browser/* routes and
 // the envelopes, rows and actions they carry (internal/api/browser.go,
@@ -519,6 +528,12 @@ const SchemaVersion = 78
 // (KNOWN_BROWSER_APIS) before the daemon carrying it is deployed.
 // 1: the browser seam as of schema 76.
 const BrowserAPIVersion = 1
+
+// LongPollHeader is on every GET /v1/snapshot response of a daemon that honours
+// `wait` (schema 79). A caller must not send `wait` to a daemon whose last
+// response lacked it: that daemon would answer immediately every time, and a
+// caller that re-asks as soon as it is answered would spin.
+const LongPollHeader = "X-Sesh-Long-Poll"
 
 // RoutedByHeader is stamped on EVERY response /v1/route produces (schema 51) — the
 // proxied peer's answer and the route's own refusals alike — naming the machine it

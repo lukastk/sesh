@@ -39,6 +39,15 @@ type Daemon struct {
 	ln        net.Listener
 	started   time.Time
 
+	// closing is closed when Shutdown begins, so handlers that hold a request
+	// open (a long-polled /v1/snapshot) answer and return instead of keeping
+	// the HTTP servers from shutting down. nil in a hand-built test daemon,
+	// where it simply never fires. snapWaiters counts the held snapshot
+	// requests (bounded by maxSnapshotWaiters).
+	closing     chan struct{}
+	closeOnce   sync.Once
+	snapWaiters atomic.Int32
+
 	// headless turn tracking: a stateless-per-turn headless thread is "working"
 	// exactly while a turn process is in flight (this daemon spawned it). The last
 	// reply is kept for retrieval. In-memory: a daemon restart loses in-flight
@@ -244,6 +253,7 @@ func New(cfg config.Config) (*Daemon, error) {
 	if removedMappings > 0 {
 		log.Printf("daemon: repaired %d orphaned durable artifact mapping(s) after interrupted thread deletion", removedMappings)
 	}
+	d.closing = make(chan struct{})
 	d.maint = newMaintainer(d)
 	d.models = newModelObserver(d)
 	d.mesh = newMeshSync(d)
@@ -413,10 +423,22 @@ func (d *Daemon) Serve() error {
 	return err
 }
 
+// releaseHeldRequests makes every handler that is holding a request open answer
+// now. Idempotent. Shutdown calls it first: http.Server.Shutdown waits for
+// in-flight handlers, and a held one would otherwise keep it waiting.
+func (d *Daemon) releaseHeldRequests() {
+	d.closeOnce.Do(func() {
+		if d.closing != nil {
+			close(d.closing)
+		}
+	})
+}
+
 // Shutdown gracefully stops the HTTP server and closes the store. Safe to call
 // once. On-disk markers (pid/socket) are removed by Serve's deferred cleanup, in
 // the foreground, so they are gone deterministically before the process exits.
 func (d *Daemon) Shutdown(ctx context.Context) error {
+	d.releaseHeldRequests()
 	d.stopTransferSweeper()
 	d.stopIdleStopper()
 	d.stopPastes()

@@ -217,6 +217,9 @@ func newMeshSync304Fixture(t *testing.T) *meshSync304Fixture {
 	t.Helper()
 	f := newMeshSyncFixture(t, 2*time.Second) // reuse the real-store fixture scaffolding
 	t.Cleanup(f.close)
+	// These tests drive one round per tick() and read the exchange it made, so
+	// long-polling is off here; meshlongpoll_test.go covers it.
+	f.s.longPollWait = 0
 
 	peerD := seedMaintDaemon(t, snap("p-1", false, api.Headful))
 	var mu sync.Mutex

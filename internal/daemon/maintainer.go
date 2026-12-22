@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -154,6 +155,17 @@ type maintainer struct {
 	tombstones     map[string]int64
 	minReliableGen int64
 
+	// The change signal for long-polled /v1/snapshot requests (schema 79,
+	// guarded by mu). changeCh is closed, and replaced, by announce() whenever
+	// gen has advanced since the last announcement (announcedGen): a held
+	// request waits on the channel it read BEFORE computing its delta, so a
+	// change can never slip between the two. announce runs once at the END of
+	// a tick, not per publish: one tick's changes then wake a waiter once and
+	// reach it as ONE delta, instead of as its first row followed by the rest
+	// a round later.
+	changeCh     chan struct{}
+	announcedGen int64
+
 	// staleBound is authorityStaleBound, injectable so a test need not freeze a
 	// pane for two real minutes. Maintainer-goroutine reads only.
 	staleBound time.Duration
@@ -200,7 +212,29 @@ func newMaintainer(d *Daemon) *maintainer {
 		tombstones: map[string]int64{},
 		staleBound: authorityStaleBound,
 		paneStatus: map[string]statusFields{},
+		changeCh:   make(chan struct{}),
 	}
+}
+
+// changeSignal returns a channel that is closed at the next announced change.
+// Read it BEFORE reading the state it guards.
+func (m *maintainer) changeSignal() <-chan struct{} {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.changeCh
+}
+
+// announce wakes every long-polled snapshot request if the published state
+// changed since the last announcement. Called at the end of every tick.
+func (m *maintainer) announce() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gen == m.announcedGen {
+		return
+	}
+	m.announcedGen = m.gen
+	close(m.changeCh)
+	m.changeCh = make(chan struct{})
 }
 
 // start launches the maintainer loop.
@@ -245,6 +279,7 @@ func (m *maintainer) run() {
 // (live runtime, which changes without record writes) are re-derived. A
 // settled archived thread costs nothing per tick.
 func (m *maintainer) tick() {
+	defer m.announce() // whatever this tick published reaches held snapshot requests as one delta
 	now := time.Now()
 	rev, revErr := m.d.store.ThreadsRev()
 	needFull := revErr != nil || !m.haveRev || rev != m.lastRev ||
@@ -790,22 +825,35 @@ func (st *liveState) stampFieldLocked(field string, gen int64) {
 //     since the cursor) instead of a whole row. Only a client that asks gets
 //     patches: one that does not know them would take a partial row for the
 //     whole record.
+//   - `?since=<cursor>&wait=<duration>` (schema 79): when the cursor's delta is
+//     empty, hold the request instead of answering (holdSnapshot).
 //   - If-None-Match/ETag (cursor-less clients): an unchanged full payload costs
 //     a bodyless 304.
 func (d *Daemon) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	// Every response says that `wait` is honoured here (schema 79): a caller
+	// only long-polls a daemon whose last answer carried this.
+	w.Header().Set(api.LongPollHeader, "1")
 	if since := r.URL.Query().Get("since"); since != "" {
 		partial := r.URL.Query().Get("partial") == "1"
-		if changed, patches, removed, cur, ok := d.maint.deltaSince(since, partial); ok {
-			writeJSON(w, http.StatusOK, api.MachineSnapshot{
-				Schema:          api.SchemaVersion,
-				Machine:         d.cfg.Machine,
-				GeneratedAtUnix: time.Now().Unix(),
-				Threads:         sortedSnapshotThreads(changed),
-				Patches:         patches,
-				Delta:           true,
-				Removed:         removed,
-				Generation:      d.maint.cursor(cur),
-			})
+		var wait time.Duration
+		if raw := r.URL.Query().Get("wait"); raw != "" {
+			parsed, err := time.ParseDuration(raw)
+			if err != nil || parsed < 0 {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("wait=%q is not a duration (want e.g. 25s)", raw))
+				return
+			}
+			wait = min(parsed, maxSnapshotWait)
+		}
+		// Read the change signal BEFORE the delta: a change that lands after
+		// the delta was computed has then already closed this channel.
+		changed := d.maint.changeSignal()
+		if delta, ok := d.snapshotDelta(since, partial); ok {
+			if wait == 0 || !emptyDelta(delta) || !d.admitSnapshotWaiter() {
+				writeJSON(w, http.StatusOK, delta)
+				return
+			}
+			defer d.snapWaiters.Add(-1)
+			d.holdSnapshot(w, r, since, partial, wait, changed, delta)
 			return
 		}
 	}
@@ -821,6 +869,116 @@ func (d *Daemon) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+// Long-polling (schema 79, _dev/MESH.md): `?since=<cursor>&wait=<duration>`.
+const (
+	// maxSnapshotWait caps how long one request is held, whatever it asks for.
+	maxSnapshotWait = 60 * time.Second
+	// snapshotHeartbeat is how often a held request sends one newline. The
+	// newline is JSON whitespace in front of the body, so any JSON reader
+	// ignores it; to the caller it is proof, once a second, that this daemon
+	// is alive and that nothing has changed since the cursor — the same two
+	// facts a round of 1 Hz polling established.
+	snapshotHeartbeat = 1 * time.Second
+	// maxSnapshotWaiters bounds the requests held at once (each is a goroutine
+	// and a connection). A mesh has a handful of peers; past the bound a
+	// request is simply answered at once, as if it had not asked to wait.
+	maxSnapshotWaiters = 64
+)
+
+// snapshotDelta builds the delta response for a cursor; ok=false means the
+// cursor cannot be served incrementally and the caller answers in full.
+func (d *Daemon) snapshotDelta(since string, partial bool) (api.MachineSnapshot, bool) {
+	changed, patches, removed, cur, ok := d.maint.deltaSince(since, partial)
+	if !ok {
+		return api.MachineSnapshot{}, false
+	}
+	return api.MachineSnapshot{
+		Schema:          api.SchemaVersion,
+		Machine:         d.cfg.Machine,
+		GeneratedAtUnix: time.Now().Unix(),
+		Threads:         sortedSnapshotThreads(changed),
+		Patches:         patches,
+		Delta:           true,
+		Removed:         removed,
+		Generation:      d.maint.cursor(cur),
+	}, true
+}
+
+func emptyDelta(s api.MachineSnapshot) bool {
+	return len(s.Threads) == 0 && len(s.Patches) == 0 && len(s.Removed) == 0
+}
+
+// admitSnapshotWaiter reserves one of the maxSnapshotWaiters slots; the caller
+// releases it with snapWaiters.Add(-1).
+func (d *Daemon) admitSnapshotWaiter() bool {
+	if d.snapWaiters.Add(1) > maxSnapshotWaiters {
+		d.snapWaiters.Add(-1)
+		return false
+	}
+	return true
+}
+
+// holdSnapshot keeps a request with nothing to send open until there is
+// something: a change the cursor has not seen (answered with that delta), the
+// end of the wait (the empty delta), the daemon stopping (the empty delta, so
+// the caller is answered rather than cut off), or the caller going away
+// (nothing: there is nobody to answer). It commits the response headers at once
+// and then sends a newline every snapshotHeartbeat until the body.
+//
+// A cursor can stop being servable while it is held (the deletion log
+// overflowed). The answer is then the full snapshot, as it would have been had
+// the request arrived a moment later.
+func (d *Daemon) holdSnapshot(w http.ResponseWriter, r *http.Request, since string, partial bool, wait time.Duration, changed <-chan struct{}, last api.MachineSnapshot) {
+	flusher, canFlush := w.(http.Flusher)
+	if !canFlush {
+		writeJSON(w, http.StatusOK, last) // cannot stream a heartbeat: answer now
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	answer := func(v any) {
+		json.NewEncoder(w).Encode(v) //nolint:errcheck — a caller that left cannot be told
+	}
+	expire := time.NewTimer(wait)
+	defer expire.Stop()
+	beat := time.NewTicker(snapshotHeartbeat)
+	defer beat.Stop()
+	for {
+		select {
+		case <-changed:
+			changed = d.maint.changeSignal()
+			delta, ok := d.snapshotDelta(since, partial)
+			if !ok {
+				snap, gen := d.maint.snapshotWithGen()
+				snap.Threads = sortedSnapshotThreads(snap.Threads)
+				snap.Generation = d.maint.cursor(gen)
+				answer(snap)
+				return
+			}
+			if !emptyDelta(delta) {
+				answer(delta)
+				return
+			}
+			last = delta // a change that left every published row as it was: keep holding
+		case <-beat.C:
+			if _, err := w.Write([]byte("\n")); err != nil {
+				return // the caller is gone
+			}
+			flusher.Flush()
+		case <-expire.C:
+			last.GeneratedAtUnix = time.Now().Unix()
+			answer(last)
+			return
+		case <-d.closing:
+			answer(last)
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
 }
 
 // sortedSnapshotThreads orders the wire payload by thread ID so it — and thus

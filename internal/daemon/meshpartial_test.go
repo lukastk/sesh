@@ -46,11 +46,11 @@ func partialClient(t *testing.T, d *Daemon) *client.Client {
 
 func fetchPartial(t *testing.T, c *client.Client, since string) api.MachineSnapshot {
 	t.Helper()
-	snap, _, notMod, err := c.SnapshotWith(t.Context(), client.SnapshotOptions{Since: since, Partial: true})
-	if err != nil || notMod {
-		t.Fatalf("partial fetch since %q: err=%v notMod=%v", since, err, notMod)
+	res, err := c.SnapshotWith(t.Context(), client.SnapshotOptions{Since: since, Partial: true})
+	if err != nil || res.NotModified {
+		t.Fatalf("partial fetch since %q: err=%v notMod=%v", since, err, res.NotModified)
 	}
-	return snap
+	return res.Snapshot
 }
 
 func setKeys(p api.ThreadPatch) []string {
@@ -444,6 +444,7 @@ func newPartialFixture(t *testing.T, peerD *Daemon, oldServer bool) *partialFixt
 	f.d.view = newMeshView(st)
 	f.d.view.onChange = func(cs []snapChange) { f.events = append(f.events, cs...) }
 	f.s = newMeshSync(f.d)
+	f.s.longPollWait = 0 // sync() runs single plain rounds; long-polling has its own tests
 	return f
 }
 

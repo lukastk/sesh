@@ -53,6 +53,18 @@ func NewRemote(addr, token string) *Client {
 	}
 }
 
+// NewRemoteHeld is NewRemote without the 15 s per-call limit, for calls the
+// daemon answers late on purpose (a long-polled snapshot, SnapshotOptions.Wait).
+// Nothing bounds a call but its context: every call on this client MUST carry a
+// deadline.
+func NewRemoteHeld(addr, token string) *Client {
+	return &Client{
+		base:  "http://" + addr,
+		token: token,
+		http:  &http.Client{},
+	}
+}
+
 // NewRouted builds a client for PEER machine's daemon that goes THROUGH the local
 // daemon on socketPath (schema 51, /v1/route/<machine>/...): the local daemon
 // forwards each request on the keep-alive connection its mesh sync already holds to

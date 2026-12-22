@@ -29,6 +29,11 @@ import (
 // fire). Otherwise one round per idleInterval, snapping back instantly on the
 // next demand via kick() so the first mesh read after an idle stretch is fresh
 // within ~an RTT, not one interval later.
+//
+// "Full cadence" is one round per tick only against a peer that cannot
+// long-poll. A schema-79 peer HOLDS the request until it has something to send
+// (peerLoop, _dev/MESH.md): the ticker then finds that peer's goroutine still
+// busy and leaves it alone.
 const (
 	meshSyncTick     = 1 * time.Second
 	meshFetchTimeout = 8 * time.Second
@@ -51,6 +56,14 @@ const (
 	// rides the existing conditional GET (If-None-Match), costs ~100 B when
 	// consistent, and heals with the full payload it gets back when not.
 	meshReconcileInterval = time.Hour
+	// meshLongPollWait is how long a peer is asked to hold a sync request that
+	// has nothing to send (schema 79). Past it the peer answers with an empty
+	// delta and the request is issued again.
+	meshLongPollWait = 25 * time.Second
+	// meshSpareWarmInterval: how often, while a request to a peer is held, one
+	// tiny request is sent beside it (see keepSpareWarm). Must stay under
+	// http.DefaultTransport's 90 s idle-connection lifetime.
+	meshSpareWarmInterval = 60 * time.Second
 )
 
 type meshSync struct {
@@ -112,6 +125,26 @@ type meshSync struct {
 	// over ssh-exec: hit the peer's running daemon, don't reconnect every tick).
 	cmu     sync.Mutex
 	clients map[string]*client.Client
+
+	// Long-polling (schema 79, all under lmu).
+	//   - longPoll: the peer's LAST answer said it honours `wait`. Only then is
+	//     the next request sent with a wait, and only then does a peer's sync
+	//     goroutine go round again by itself (peerLoop). Dropped on any failed
+	//     round, so a peer is always re-probed with a plain request first.
+	//   - pokes: one buffered wake-up per peer, which cuts short the pause
+	//     between two rounds (a nudge: the peer is known to have just changed).
+	//   - warmedAt: when a spare connection to the peer was last used.
+	// longPollWait and spareWarmInterval are the two constants, injectable in
+	// tests (a zero longPollWait turns long-polling off: every round is then a
+	// plain request on the tick); so is heldIdleTimeout, the silence after
+	// which a held request is given up (fetchTimeout unless set).
+	lmu               sync.Mutex
+	longPoll          map[string]bool
+	pokes             map[string]chan struct{}
+	warmedAt          map[string]time.Time
+	longPollWait      time.Duration
+	spareWarmInterval time.Duration
+	heldIdleTimeout   time.Duration
 }
 
 func newMeshSync(d *Daemon) *meshSync {
@@ -127,6 +160,12 @@ func newMeshSync(d *Daemon) *meshSync {
 		cursors:      map[string]string{},
 		reconciledAt: map[string]time.Time{},
 		clients:      map[string]*client.Client{},
+		longPoll:     map[string]bool{},
+		pokes:        map[string]chan struct{}{},
+		warmedAt:     map[string]time.Time{},
+		longPollWait: meshLongPollWait,
+
+		spareWarmInterval: meshSpareWarmInterval,
 	}
 }
 
@@ -234,13 +273,14 @@ func (s *meshSync) tick() {
 	}
 }
 
-// launchSync starts one guarded fetch goroutine for a peer (skipped if that
-// peer already has one in flight — the tick/nudge shared discipline).
-func (s *meshSync) launchSync(p peers.Peer) {
+// launchSync starts one guarded sync goroutine for a peer and reports whether
+// it did: a peer that already has one is left alone (the tick/nudge shared
+// discipline: never two fetches to one peer).
+func (s *meshSync) launchSync(p peers.Peer) bool {
 	s.imu.Lock()
 	if s.inflight[p.Machine] {
 		s.imu.Unlock()
-		return
+		return false
 	}
 	s.inflight[p.Machine] = true
 	s.imu.Unlock()
@@ -252,7 +292,160 @@ func (s *meshSync) launchSync(p peers.Peer) {
 			delete(s.inflight, p.Machine)
 			s.imu.Unlock()
 		}()
-		s.syncPeer(p)
+		s.peerLoop(p)
+	}()
+	return true
+}
+
+// syncNow is launchSync for a caller that KNOWS the peer just changed (a routed
+// write to it succeeded): if the peer's goroutine is pausing between two
+// rounds, it goes round now instead of when the pause ends. The ticker never
+// does this — a tick is not news, and a tick that cut the pause would undo it.
+func (s *meshSync) syncNow(p peers.Peer) {
+	if !s.launchSync(p) {
+		s.poke(p.Machine)
+	}
+}
+
+// peerLoop syncs one peer: one round, and then — only while the peer long-polls
+// (schema 79) and the mesh view is in demand — round after round without
+// waiting for the next tick: ask, apply, ask again. Each request then waits AT
+// the peer until there is something to send, so a quiet peer costs one small
+// exchange per longPollWait instead of one per second, and a change arrives
+// when it happens instead of at the next tick.
+//
+// Everything else stays with the ticker, exactly as before long-polling:
+//   - A peer that does not long-poll (an older daemon, the ssh transport) gets
+//     one round per launch, so one round per tick.
+//   - A failed round ends the loop; the next tick retries with a plain request
+//     under fetchTimeout. A peer is only ever long-polled right after a round
+//     that succeeded.
+//   - While idling (no demand) a request is not held: holding would keep a
+//     connection and a heartbeat going for a view nobody reads. The idle
+//     cadence's one plain round per idleInterval, and the kick on new demand,
+//     work as they always did.
+//
+// Two rounds to one peer never START less than tickInterval apart. A wait that
+// expired quietly took far longer than that, so it is re-issued at once; a
+// round answered early because something changed is followed by a pause. That
+// one rule is what keeps a busy peer (it changes every second) at the request
+// rate it had under polling, and what makes a tight loop impossible whatever a
+// peer answers.
+func (s *meshSync) peerLoop(p peers.Peer) {
+	for {
+		started := time.Now()
+		ok := s.syncPeer(p)
+		if !ok || !s.holds(p) {
+			return
+		}
+		s.keepSpareWarm(p)
+		if pause := s.tickInterval - time.Since(started); pause > 0 {
+			t := time.NewTimer(pause)
+			select {
+			case <-t.C:
+			case <-s.pokeChan(p.Machine):
+				t.Stop()
+			case <-s.stop:
+				t.Stop()
+				return
+			}
+		}
+		select {
+		case <-s.stop:
+			return
+		default:
+		}
+		// The registry may have changed while this goroutine went round: a
+		// removed or edited peer ends the loop, and the next tick starts from
+		// what is registered now.
+		reg, err := peers.Load(s.d.cfg.PeersPath())
+		if err != nil {
+			return
+		}
+		if cur, still := reg.Get(p.Machine); !still || cur != p {
+			return
+		}
+	}
+}
+
+// holds reports whether the NEXT request to p should be a long-poll: the peer
+// said it honours `wait` in its last answer, it is reached over http, and the
+// sync is at full cadence (shouldSync(0): idling off, hooks, or live demand).
+func (s *meshSync) holds(p peers.Peer) bool {
+	if s.longPollWait <= 0 || p.Transport() != "http" || !s.shouldSync(0) {
+		return false
+	}
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	return s.longPoll[p.Machine]
+}
+
+func (s *meshSync) setLongPoll(machine string, capable bool) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	if capable {
+		s.longPoll[machine] = true
+	} else {
+		delete(s.longPoll, machine)
+	}
+}
+
+func (s *meshSync) pokeChan(machine string) chan struct{} {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	ch := s.pokes[machine]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		s.pokes[machine] = ch
+	}
+	return ch
+}
+
+// poke ends the pause between two rounds of machine's loop (never blocks;
+// coalesces). A request that is being held needs no poke: the change that
+// prompted it is what the peer is waiting to report.
+func (s *meshSync) poke(machine string) {
+	select {
+	case s.pokeChan(machine) <- struct{}{}:
+	default:
+	}
+}
+
+// keepSpareWarm keeps a second connection to a long-polled peer open. The
+// daemon's other calls to a peer (the /v1/route proxy behind `--machine`, the
+// live fan-out) take a connection from the same pool (http.DefaultTransport)
+// as the sync, and relied on the sync's once-a-second round to leave a warm
+// one there. A held request occupies its connection for the whole wait, so
+// without this every such call would open a new one first — a TCP handshake
+// the caller used not to pay. One GET /v1/health per spareWarmInterval, sent
+// while the sync's own connection is busy, keeps a spare in the pool.
+func (s *meshSync) keepSpareWarm(p peers.Peer) {
+	s.lmu.Lock()
+	due := time.Since(s.warmedAt[p.Machine]) >= s.spareWarmInterval
+	if due {
+		s.warmedAt[p.Machine] = time.Now()
+	}
+	s.lmu.Unlock()
+	if !due {
+		return
+	}
+	token, err := p.ResolveAPIToken()
+	if err != nil {
+		return // the sync round reports a bad token; this is only a warm-up
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		// Let the next round's request take the sync's connection first, so
+		// this one opens (or reuses) the OTHER one.
+		select {
+		case <-time.After(s.tickInterval):
+		case <-s.stop:
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, s.fetchTimeout)
+		defer cancel()
+		s.remoteClient(p.ApiAddr, token).Health(ctx) //nolint:errcheck — the sync round is what judges the peer
 	}()
 }
 
@@ -262,7 +455,8 @@ func (s *meshSync) launchSync(p peers.Peer) {
 // a loud error for an unknown machine (a typo'd nudge must not silently no-op).
 // If a fetch for that peer is already in flight its result may predate the
 // write; the handler's demand bump keeps the cadence active so the next ~1s
-// tick covers that race.
+// tick covers that race. A peer being long-polled needs nothing: the write is
+// a change, and the change answers the held request.
 func (s *meshSync) nudgePeer(machine string) error {
 	reg, err := peers.Load(s.d.cfg.PeersPath())
 	if err != nil {
@@ -272,7 +466,7 @@ func (s *meshSync) nudgePeer(machine string) error {
 	if !ok {
 		return fmt.Errorf("unknown machine %q: no peer registered (see `sesh peer add`)", machine)
 	}
-	s.launchSync(p)
+	s.syncNow(p)
 	return nil
 }
 
@@ -283,22 +477,30 @@ func (s *meshSync) nudgePeer(machine string) error {
 // (schema 78), merged onto the cached row; without one, the remembered ETag
 // makes an unchanged snapshot a bodyless 304. Any degradation goes toward a FULL
 // refetch — never toward stale-but-fresh-looking data.
-func (s *meshSync) syncPeer(p peers.Peer) {
+//
+// With a cursor, and a peer that long-polls (holds), the request WAITS at the
+// peer until it has something to send. The return value says whether the round
+// reached the peer; peerLoop goes round again only after one that did.
+func (s *meshSync) syncPeer(p peers.Peer) bool {
 	etag, cursor := s.condStateOf(p.Machine)
 	if cursor != "" {
 		etag = "" // one conditional mode at a time; the cursor wins while held
 	}
-	snap, newETag, notModified, err := s.fetchPeerSnapshot(p, etag, cursor)
+	var wait time.Duration
+	if cursor != "" && s.holds(p) {
+		wait = s.longPollWait
+	}
+	snap, newETag, notModified, err := s.fetchPeerSnapshot(p, etag, cursor, wait)
 	if err != nil {
 		// A fetch aborted by shutdown says nothing about the peer — don't flip it
 		// stale on the way out. Cursor/ETag survive an outage: they still match
 		// the retained payload, and a restarted peer daemon rejects the old
 		// cursor (new epoch) into a full resync anyway.
 		if s.ctx.Err() != nil {
-			return
+			return false
 		}
-		s.d.view.markUnreachable(p.Machine) // next tick retries
-		return
+		s.markUnreachable(p.Machine) // next tick retries
+		return false
 	}
 
 	now := time.Now().Unix()
@@ -307,7 +509,7 @@ func (s *meshSync) syncPeer(p peers.Peer) {
 		// 304: the full payload is byte-unchanged — refresh freshness only.
 		if !s.d.view.touch(p.Machine, now) {
 			s.syncPeerFull(p) // cache entry vanished under us — full refetch
-			return
+			return true
 		}
 		s.maybeReconcile(p)
 	case snap.Delta:
@@ -316,11 +518,11 @@ func (s *meshSync) syncPeer(p peers.Peer) {
 			// 304 (~100 B), same handling.
 			if !s.d.view.touch(p.Machine, now) {
 				s.syncPeerFull(p)
-				return
+				return true
 			}
 			s.rememberCursor(p.Machine, snap.Generation)
 			s.maybeReconcile(p)
-			return
+			return true
 		}
 		ok, err := s.d.view.applyDelta(p.Machine, now, snap.Threads, snap.Patches, snap.Removed)
 		if err != nil || !ok {
@@ -333,12 +535,13 @@ func (s *meshSync) syncPeer(p peers.Peer) {
 			}
 			s.clearCondState(p.Machine)
 			s.syncPeerFull(p) // no view base / unusable patch / write failed — full resync
-			return
+			return true
 		}
 		s.rememberCursor(p.Machine, snap.Generation)
 	default:
 		s.storeFull(p.Machine, snap, newETag, now)
 	}
+	return true
 }
 
 // maybeReconcile runs the C4 divergence check when due — and ONLY off a
@@ -364,12 +567,12 @@ func (s *meshSync) maybeReconcile(p peers.Peer) {
 	if localHash == "" {
 		return // marshal failure: skip, never a false verdict
 	}
-	snap, newETag, notModified, err := s.fetchPeerSnapshot(p, localHash, "")
+	snap, newETag, notModified, err := s.fetchPeerSnapshot(p, localHash, "", 0)
 	if err != nil {
 		if s.ctx.Err() != nil {
 			return
 		}
-		s.d.view.markUnreachable(p.Machine)
+		s.markUnreachable(p.Machine)
 		return
 	}
 	now := time.Now().Unix()
@@ -393,12 +596,12 @@ func (s *meshSync) markReconciled(machine string) {
 // can't be trusted (missing cache row, missing working base, failed write).
 func (s *meshSync) syncPeerFull(p peers.Peer) {
 	s.clearCondState(p.Machine)
-	snap, newETag, _, err := s.fetchPeerSnapshot(p, "", "")
+	snap, newETag, _, err := s.fetchPeerSnapshot(p, "", "", 0)
 	if err != nil {
 		if s.ctx.Err() != nil {
 			return
 		}
-		s.d.view.markUnreachable(p.Machine)
+		s.markUnreachable(p.Machine)
 		return
 	}
 	s.storeFull(p.Machine, snap, newETag, time.Now().Unix())
@@ -453,6 +656,14 @@ func (s *meshSync) clearCondState(machine string) {
 	delete(s.cursors, machine)
 }
 
+// markUnreachable records a failed round: the peer is shown stale, and it is
+// no longer taken to long-poll — the next round is a plain request under
+// fetchTimeout, which is what finds out when the peer is back.
+func (s *meshSync) markUnreachable(machine string) {
+	s.setLongPoll(machine, false)
+	s.d.view.markUnreachable(machine)
+}
+
 // fetchPeerSnapshot pulls a peer's maintained snapshot over the peer's CONFIGURED
 // transport (peers.Peer.Transport): http for a peer with a TCP API, ssh otherwise.
 // Either way the result is the peer's MachineSnapshot — an O(1) read of ITS
@@ -460,11 +671,19 @@ func (s *meshSync) clearCondState(machine string) {
 // older peer ignores them and serves the full 200); the ssh transport always
 // returns the full payload. A transport failure is returned LOUDLY (the caller
 // marks the peer unreachable); there is no silent ssh fallback for an http peer.
-func (s *meshSync) fetchPeerSnapshot(p peers.Peer, etag, since string) (snap api.MachineSnapshot, newETag string, notModified bool, err error) {
-	ctx, cancel := context.WithTimeout(s.ctx, s.fetchTimeout)
+//
+// Time limits. A plain request (wait 0) must be answered in full within
+// fetchTimeout, as always. A held one (wait > 0) is given wait + fetchTimeout
+// in all — and must not go silent for longer than the idle timeout
+// (fetchTimeout unless heldIdleTimeout is set): a holding peer sends a byte a
+// second, so silence means the peer or the path to it is gone. A dead peer is
+// therefore noticed one idle timeout after its last byte, not at the end of the
+// wait.
+func (s *meshSync) fetchPeerSnapshot(p peers.Peer, etag, since string, wait time.Duration) (snap api.MachineSnapshot, newETag string, notModified bool, err error) {
+	ctx, cancel := context.WithTimeout(s.ctx, wait+s.fetchTimeout)
 	defer cancel()
 	if p.Transport() == "http" {
-		return s.fetchPeerSnapshotHTTP(ctx, p, etag, since)
+		return s.fetchPeerSnapshotHTTP(ctx, p, etag, since, wait)
 	}
 	threads, err := s.fetchPeerSnapshotSSH(ctx, p)
 	return api.MachineSnapshot{Threads: threads}, "", false, err
@@ -473,25 +692,43 @@ func (s *meshSync) fetchPeerSnapshot(p peers.Peer, etag, since string) (snap api
 // fetchPeerSnapshotHTTP talks directly to the peer daemon's TCP API (GET
 // /v1/snapshot with a bearer token) — no remote process spawn, hits the peer's
 // already-running maintainer from memory.
-func (s *meshSync) fetchPeerSnapshotHTTP(ctx context.Context, p peers.Peer, etag, since string) (api.MachineSnapshot, string, bool, error) {
+func (s *meshSync) fetchPeerSnapshotHTTP(ctx context.Context, p peers.Peer, etag, since string, wait time.Duration) (api.MachineSnapshot, string, bool, error) {
 	token, err := p.ResolveAPIToken()
 	if err != nil {
 		return api.MachineSnapshot{}, "", false, err
 	}
 	// Always ask for changed fields only: the cursor in `since` describes rows
 	// this daemon's view holds, which is exactly what a patch is applied onto.
-	return s.remoteClient(p.ApiAddr, token).SnapshotWith(ctx, client.SnapshotOptions{ETag: etag, Since: since, Partial: true})
+	opts := client.SnapshotOptions{ETag: etag, Since: since, Partial: true}
+	if wait > 0 {
+		opts.Wait = wait
+		opts.IdleTimeout = s.fetchTimeout
+		if s.heldIdleTimeout > 0 {
+			opts.IdleTimeout = s.heldIdleTimeout
+		}
+		// Every byte of a held request says: the peer is up, and nothing has
+		// changed since the cursor. That is exactly what an empty delta said
+		// once a second under polling, so it refreshes freshness the same way.
+		opts.OnAlive = func() { s.d.view.touch(p.Machine, time.Now().Unix()) }
+	}
+	res, err := s.remoteClient(p.ApiAddr, token).SnapshotWith(ctx, opts)
+	if err != nil {
+		return api.MachineSnapshot{}, "", false, err
+	}
+	s.setLongPoll(p.Machine, res.LongPoll)
+	return res.Snapshot, res.ETag, res.NotModified, nil
 }
 
 // remoteClient returns a reused HTTP client for (addr, token), so keep-alive holds
-// the TCP connection across the 1s sync ticks.
+// the TCP connection across sync rounds. It has no per-call time limit of its own
+// (a held request outlives any fixed one): every call passes a context deadline.
 func (s *meshSync) remoteClient(addr, token string) *client.Client {
 	key := addr + "\x00" + token
 	s.cmu.Lock()
 	defer s.cmu.Unlock()
 	c, ok := s.clients[key]
 	if !ok {
-		c = client.NewRemote(addr, token)
+		c = client.NewRemoteHeld(addr, token)
 		s.clients[key] = c
 	}
 	return c

@@ -90,7 +90,7 @@ launched with**, so after updating sesh you need `mmt-kill && mmt-start` (or
 is wedged right now, that same restart is the recovery — rebuilding the sidebar
 (`prefix+r`) will not help, because the rot is in the window attaches, not the sidebar.
 
-**Mesh sync cadence (demand-driven).** The background peer sync runs at full pace (~1s)
+**Mesh sync cadence (demand-driven).** The background peer sync runs at full pace
 only while something is consuming the mesh view — a `sesh tui` or browser-client poll or an
 `--all-machines` read — or when `[[hooks]]` are configured (hooks observe remote threads
 through the cache, so they pin full pace). Otherwise it idles to `[mesh] idle_interval`
@@ -101,7 +101,12 @@ the TUI after an idle stretch is fresh within ~a round trip. `sesh peer list` sh
 always). Between schema-41 daemons each sync round transfers only the rows that CHANGED
 since the last one (delta sync; an unchanged round is ~100 bytes), between schema-78
 daemons a changed row the peer already holds transfers as its changed fields only, and
-against older daemons an unchanged snapshot is a bodyless 304 (ETag). What the views SHOW is unchanged
+against older daemons an unchanged snapshot is a bodyless 304 (ETag). Full pace means
+one request a second against a pre-79 peer. Between schema-79 daemons the request
+waits at the peer instead (long-polling): a change arrives when it happens, a quiet
+peer costs one small exchange per 25 s plus a one-byte heartbeat a second, and that
+heartbeat keeps "synced Ns ago" current. A peer that vanishes is still shown offline
+within about 9 s. What the views SHOW is unchanged
 by any of this — every machine's full thread set, archived included, still replicates
 across the mesh.
 

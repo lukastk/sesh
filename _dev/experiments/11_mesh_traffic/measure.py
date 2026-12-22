@@ -95,7 +95,9 @@ def cmd_feed(a):
         sys.exit("the daemon sent no delta cursor (pre-schema-41): nothing to follow")
     print(f"full snapshot: {len(full['threads'])} threads, {wire} B on the wire ({plain} B of JSON), {dt*1000:.0f} ms")
 
+    lat = []
     rounds = []  # (changed_rows, wire_total, body_plain, seconds_held)
+    feed_started = time.monotonic()
     long_poll = None
     end = time.monotonic() + a.seconds
     while time.monotonic() < end:
@@ -112,29 +114,45 @@ def cmd_feed(a):
             print("  (cursor rejected: full resync)")
         cursor = snap.get("generation", cursor)
         changed = len(snap.get("threads") or []) + len(snap.get("patches") or [])
+        got = time.time()
+        for p in snap.get("patches") or []:
+            v = (p.get("set") or {}).get("last_active_unix")
+            if isinstance(v, int) and v > 0:
+                lat.append(got - v)
         rounds.append((changed, rq + rh + wire, plain, dt))
         if a.verbose:
             print(f"  {changed} changed  {rq + rh + wire:6d} B wire  ({wire} B body, {plain} B json)  {dt*1000:6.0f} ms"
                   f"  full={len(snap.get('threads') or [])} patch={len(snap.get('patches') or [])}")
-        if not (a.wait and long_poll):
-            # The fixed cadence: one round per second, as meshSyncTick.
-            time.sleep(max(0.0, 1.0 - (time.monotonic() - started)))
+        # The syncer's pacing: two rounds never start less than one tick (1 s)
+        # apart. Under polling that IS the cadence; under long-polling a round
+        # held longer than that is followed by the next one at once.
+        time.sleep(max(0.0, 1.0 - (time.monotonic() - started)))
 
     n = len(rounds)
-    elapsed = a.seconds
     total = sum(r[1] for r in rounds)
+    elapsed = time.monotonic() - feed_started
     busy = [r for r in rounds if r[0] > 0]
     quiet = [r for r in rounds if r[0] == 0]
     rows = sum(r[0] for r in busy)
     print(f"mode: partial={'yes' if a.partial else 'no'} wait={a.wait or 'no'}"
           f"{'' if not a.wait else ' (server long-polls)' if long_poll else ' (server ignores wait: 1 s cadence)'}")
-    print(f"{n} rounds in {elapsed} s: {total} B total = {total / elapsed:.0f} B/s = {total * 3600 / elapsed / 1e6:.2f} MB/hour")
+    print(f"{n} rounds in {elapsed:.0f} s: {total} B total = {total / elapsed:.0f} B/s = {total * 3600 / elapsed / 1e6:.2f} MB/hour")
     if busy:
         print(f"  rounds with changes: {len(busy)}, {rows} changed rows, "
               f"{sum(r[1] for r in busy) / rows:.0f} B per changed row (headers included), "
               f"{sum(r[2] for r in busy) / rows:.0f} B of JSON per changed row")
     if quiet:
-        print(f"  quiet rounds: {len(quiet)}, {sum(r[1] for r in quiet) / len(quiet):.0f} B each")
+        print(f"  quiet rounds: {len(quiet)}, {sum(r[1] for r in quiet) / len(quiet):.0f} B each, "
+              f"held {sum(r[3] for r in quiet) / len(quiet):.1f} s on average")
+    if a.latency:
+        # A busy thread's last_active_unix is the owner's clock second in which it
+        # was last seen active, published by the owner's ~300 ms maintainer tick.
+        # Receiving value N at local time t means the change took (t - N) to get
+        # here, give or take the tick and the clock difference between machines.
+        lags = sorted(lat)
+        if lags:
+            print(f"  delay from a busy thread's last_active_unix second to its arrival here, {len(lags)} samples: "
+                  f"median {lags[len(lags) // 2]:.2f} s, p90 {lags[int(len(lags) * 0.9)]:.2f} s, max {lags[-1]:.2f} s")
 
 
 SS_ADDR = re.compile(r"^\S+\s+\S+\s+(\S+):(\d+)\s+(\S+):(\d+)")
@@ -196,6 +214,8 @@ def main():
     f.add_argument("--seconds", type=int, default=30)
     f.add_argument("--partial", action="store_true")
     f.add_argument("--wait", help="long-poll wait, e.g. 25s")
+    f.add_argument("--latency", action="store_true",
+                   help="with --partial: report how long busy threads' activity takes to arrive")
     f.add_argument("--verbose", "-v", action="store_true")
     f.set_defaults(fn=cmd_feed)
     c = sub.add_parser("conns")

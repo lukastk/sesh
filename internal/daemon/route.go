@@ -121,7 +121,7 @@ func (d *Daemon) handleRoute(w http.ResponseWriter, r *http.Request) {
 			// did). Reads change nothing, so they no longer trigger a peer sync.
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && resp.StatusCode < 300 {
 				d.noteMeshDemand()
-				d.mesh.launchSync(p)
+				d.mesh.syncNow(p)
 			}
 			return nil
 		},

@@ -343,6 +343,11 @@ func init() {
 		Localities:  []Locality{Remote},
 	})
 	Register(Feature{
+		ID:          "mesh.long-poll.http",
+		Description: "long-polling over the TCP API (schema 79): a syncer holds its request at a quiet peer instead of asking every second — a fraction of the exchanges, with the copy's freshness still advancing every second from the held request's heartbeat — and a change arrives as the answer to a request that was already waiting. Observed through a streaming tap between REAL daemons. The same run covers both mixed-version directions (a consumer whose peer never advertises long-polling is never sent `wait` and keeps one request per second; a request without `wait` is answered at once) and stopping a daemon with a request held (prompt, and noticed at once). HTTP-only by design: the ssh transport always full-fetches",
+		Localities:  []Locality{Remote},
+	})
+	Register(Feature{
 		ID:          "mesh.offline-listing",
 		Description: "offline browsing (SSH transport): a peer going down keeps its last-known threads listed (reachable=false, retained from cache), and a recovered peer refreshes to reachable",
 		Localities:  []Locality{Remote},

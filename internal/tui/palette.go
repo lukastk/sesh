@@ -130,7 +130,7 @@ func (m Model) handlePaletteKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		id := cands[m.paletteCursor].cmd.ID
 		m.closePalette()
-		return m.runCommand(id)
+		return m.runCommandVia(id, "palette")
 	}
 	// Type to filter — whole runes, so a paste isn't dropped.
 	switch msg.Type {

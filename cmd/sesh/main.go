@@ -39,6 +39,8 @@ func main() {
 		}
 	}
 
+	emitCLIUsage(os.Args[1:])
+
 	// `--machine X` is a pseudo-global routing flag handled before dispatch: if X is
 	// a remote peer, forward the command there over the peer's EXPLICIT transport —
 	// ssh (a real ssh hop) or http (the peer's TCP API, reached through the LOCAL

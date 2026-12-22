@@ -25,6 +25,7 @@ import (
 
 	"github.com/lukastk/sesh/internal/api"
 	"github.com/lukastk/sesh/internal/client"
+	"github.com/lukastk/sesh/internal/usage"
 )
 
 // refreshInterval is the poll cadence (poll-first, no SSE).
@@ -1366,7 +1367,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if i, ok := m.paletteRowAtY(msg.Y); ok {
 						id := cands[i].cmd.ID
 						m.closePalette()
-						return m.runCommand(id)
+						return m.runCommandVia(id, "palette")
 					}
 				}
 			}
@@ -2511,8 +2512,19 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // command cannot behave differently depending on how it was invoked (including its
 // offline-owner refusal).
 func (m Model) runCommand(id string) (tea.Model, tea.Cmd) {
+	return m.runCommandVia(id, "hotkey")
+}
+
+func (m Model) runCommandVia(id, via string) (tea.Model, tea.Cmd) {
+	ctx := map[string]any{"sidebar": m.sidebar}
+	if row, ok := m.Selected(); ok {
+		ctx["threadID"] = row.ID
+		ctx["ownerMachine"] = row.Machine
+		ctx["agent"] = row.AgentKind
+	}
+	usage.Emit("sesh", "action", "tui:"+id, via, ctx)
 	if debugEnabled() {
-		debugLog("CMD %q | cursor=%d", id, m.cursor)
+		debugLog("CMD %q via %q | cursor=%d", id, via, m.cursor)
 	}
 	// Refuse an owner-routed action on an OFFLINE machine's thread instantly (loud, no
 	// popup, no shell-out) instead of hanging on the routing timeout. Gating here —

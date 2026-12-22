@@ -251,6 +251,7 @@ func routeToMachineSSH(peer peers.Peer, rest []string) error {
 		"env",
 		"SESH_HOME=" + shellQuote(peer.Home),
 		"SESH_MACHINE=" + shellQuote(peer.Machine),
+		"SESH_USAGE_ROUTED=1",
 	}
 	if peer.CodexHome != "" {
 		// Client-side transcript reads (backup/copy) resolve codex's home from

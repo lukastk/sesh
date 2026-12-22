@@ -157,6 +157,24 @@ levers fixed it, all mixed-mesh safe:
   steady round costs ~100 bytes (an empty delta), a busy tick costs ~one row, and an
   archived thread transfers ONCE and then never again. Proven at the wire by the
   `mesh.delta-sync.http` cell (a counting proxy between two real daemons).
+- **Partial deltas (schema 78, issue #30).** A delta still re-sent a thread's WHOLE
+  row (~900 B of JSON) when only `last_active_unix` moved, which a busy thread does
+  every second. With `?since=<cursor>&partial=1` a thread the cursor already covers
+  arrives as a `ThreadPatch`: `set` holds the top-level fields whose encoded value
+  changed since the cursor, `unset` names the fields the row no longer carries (an
+  `omitempty` field back at zero), so "changed to zero" is never confused with "not
+  sent". The owner keeps, per thread, the generation at which each field last changed
+  (`liveState.fieldGen`, plus `createdGen` for the first publish) and diffs against
+  the CURSOR, so a peer that skipped several changes gets every field that moved in
+  between, with no per-peer state on the owner. A thread created after the cursor is
+  a whole row. The syncer merges each patch onto its cached row into a whole row
+  before anything is stored (`meshView.applyDelta`), so the store, the view, the
+  eventer and the hourly hash reconcile see exactly the rows a whole-row delta would
+  have produced. A patch for a row the cache does not hold is refused outright: the
+  cursor is dropped and the full snapshot fetched, never a row built from a patch.
+  Opt-in per request, so a pre-78 syncer keeps getting whole rows and a pre-78 owner
+  (which ignores the parameter) keeps sending them. Proven at the wire by the
+  `mesh.partial-delta.http` cell, in both mixed-version directions.
 - ~~**Peer-facing slim.**~~ TRIED AND REVERTED (same day): excluding archived-dead
   threads from the served snapshot made remote archived threads vanish from cached mesh
   views — the phone's archived tab collapsed to a single row. Lukas's verdict, now a

@@ -279,7 +279,8 @@ func (s *meshSync) nudgePeer(machine string) error {
 // syncPeer fetches one peer's snapshot and records the outcome. The SQLite writes
 // serialize in the store (SetMaxOpenConns(1)), so concurrent completions are safe.
 // The http fetch is CONDITIONAL: with a delta-sync cursor only the peer's CHANGED
-// rows transfer (applied onto the cached set); without one, the remembered ETag
+// rows transfer, and of a row the cache already holds only the changed FIELDS
+// (schema 78), merged onto the cached row; without one, the remembered ETag
 // makes an unchanged snapshot a bodyless 304. Any degradation goes toward a FULL
 // refetch — never toward stale-but-fresh-looking data.
 func (s *meshSync) syncPeer(p peers.Peer) {
@@ -310,7 +311,7 @@ func (s *meshSync) syncPeer(p peers.Peer) {
 		}
 		s.maybeReconcile(p)
 	case snap.Delta:
-		if len(snap.Threads) == 0 && len(snap.Removed) == 0 {
+		if len(snap.Threads) == 0 && len(snap.Removed) == 0 && len(snap.Patches) == 0 {
 			// Empty delta: nothing changed since the cursor. Same cost class as a
 			// 304 (~100 B), same handling.
 			if !s.d.view.touch(p.Machine, now) {
@@ -321,10 +322,17 @@ func (s *meshSync) syncPeer(p peers.Peer) {
 			s.maybeReconcile(p)
 			return
 		}
-		ok, err := s.d.view.applyDelta(p.Machine, now, snap.Threads, snap.Removed)
+		ok, err := s.d.view.applyDelta(p.Machine, now, snap.Threads, snap.Patches, snap.Removed)
 		if err != nil || !ok {
+			if err != nil {
+				// A delta that cannot be applied (a patch for a row this cache
+				// does not hold, a failed write) means the cursor no longer
+				// describes the cache. Say so: silent, it would look like an
+				// ordinary resync and a recurring cause would never be seen.
+				log.Printf("mesh sync: delta from %s not applied, resyncing in full: %v", p.Machine, err)
+			}
 			s.clearCondState(p.Machine)
-			s.syncPeerFull(p) // no view base / write failed — full resync
+			s.syncPeerFull(p) // no view base / unusable patch / write failed — full resync
 			return
 		}
 		s.rememberCursor(p.Machine, snap.Generation)
@@ -470,7 +478,9 @@ func (s *meshSync) fetchPeerSnapshotHTTP(ctx context.Context, p peers.Peer, etag
 	if err != nil {
 		return api.MachineSnapshot{}, "", false, err
 	}
-	return s.remoteClient(p.ApiAddr, token).SnapshotConditional(ctx, etag, since)
+	// Always ask for changed fields only: the cursor in `since` describes rows
+	// this daemon's view holds, which is exactly what a patch is applied onto.
+	return s.remoteClient(p.ApiAddr, token).SnapshotWith(ctx, client.SnapshotOptions{ETag: etag, Since: since, Partial: true})
 }
 
 // remoteClient returns a reused HTTP client for (addr, token), so keep-alive holds

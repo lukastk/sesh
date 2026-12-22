@@ -338,6 +338,11 @@ func init() {
 		Localities:  []Locality{Remote},
 	})
 	Register(Feature{
+		ID:          "mesh.partial-delta.http",
+		Description: "partial deltas over the TCP API (schema 78): a field change on a thread the peer already holds crosses the wire as a patch of the changed fields, not as a row; a change back to a zero value crosses as an explicit unset; a new thread crosses whole and a removal lands — observed through a recording proxy between REAL daemons, with the replicated set equal to the owner's full snapshot after every step. The same run covers both mixed-version directions: a consumer whose owner never sees `partial` (new client, old server) and a consumer that asks with `since` alone (old client, new server). HTTP-only by design: the ssh transport always full-fetches",
+		Localities:  []Locality{Remote},
+	})
+	Register(Feature{
 		ID:          "mesh.offline-listing",
 		Description: "offline browsing (SSH transport): a peer going down keeps its last-known threads listed (reachable=false, retained from cache), and a recovered peer refreshes to reachable",
 		Localities:  []Locality{Remote},

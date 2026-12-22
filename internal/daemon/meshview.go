@@ -133,9 +133,39 @@ func (v *meshView) replaceAll(machine string, syncedAt int64, threads []api.Thre
 // as O(changed) row upserts, patched into the view, emitted as pairs. false
 // (with no error) means the machine has no view base — a cursor without its
 // base is a bug-adjacent state; the caller must full-resync.
-func (v *meshView) applyDelta(machine string, syncedAt int64, changed []api.ThreadSnapshot, removed []string) (bool, error) {
+//
+// patches are the rows the owner sent as changed fields only (schema 78). Each
+// is merged onto the cached row into a whole row BEFORE anything is written,
+// and from there on is handled exactly like a row that arrived whole — so the
+// store, the view and the eventer see the same rows either way. A patch that
+// cannot be merged (its row is not cached, or is being removed by this same
+// delta) is an error and NOTHING of the delta is applied: the caller drops the
+// cursor and fetches the full snapshot. A row is never built from a patch.
+func (v *meshView) applyDelta(machine string, syncedAt int64, changed []api.ThreadSnapshot, patches []api.ThreadPatch, removed []string) (bool, error) {
 	v.mu.RLock()
-	_, haveBase := v.machines[machine]
+	ps, haveBase := v.machines[machine]
+	if haveBase && len(patches) > 0 {
+		gone := make(map[string]bool, len(removed))
+		for _, id := range removed {
+			gone[id] = true
+		}
+		merged := make([]api.ThreadSnapshot, 0, len(changed)+len(patches))
+		merged = append(merged, changed...)
+		for _, p := range patches {
+			base, ok := ps.threads[p.ID]
+			if !ok || gone[p.ID] {
+				v.mu.RUnlock()
+				return false, fmt.Errorf("mesh view: %s sent changed fields for thread %q, which is not in the cache", machine, p.ID)
+			}
+			row, err := api.ApplyThreadPatch(base, p)
+			if err != nil {
+				v.mu.RUnlock()
+				return false, fmt.Errorf("mesh view: %s: %w", machine, err)
+			}
+			merged = append(merged, row)
+		}
+		changed = merged
+	}
 	v.mu.RUnlock()
 	if !haveBase {
 		return false, nil
@@ -147,7 +177,7 @@ func (v *meshView) applyDelta(machine string, syncedAt int64, changed []api.Thre
 	v.rowsWritten.Add(int64(len(changed) + len(removed)))
 	var changes []snapChange
 	v.mu.Lock()
-	ps := v.machines[machine]
+	ps = v.machines[machine]
 	if ps == nil { // deleted between the check and here (peer removal): resync
 		v.mu.Unlock()
 		return false, nil

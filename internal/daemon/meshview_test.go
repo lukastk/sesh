@@ -93,7 +93,7 @@ func TestViewApplyDelta(t *testing.T) {
 	v, st, got := newTestView(t)
 
 	// No base: a cursor without its machine is a resync signal, not a write.
-	if ok, err := v.applyDelta("m1", 100, []api.ThreadSnapshot{vsnap("a", "m1", "alpha", api.BusyIdle)}, nil); ok || err != nil {
+	if ok, err := v.applyDelta("m1", 100, []api.ThreadSnapshot{vsnap("a", "m1", "alpha", api.BusyIdle)}, nil, nil); ok || err != nil {
 		t.Fatalf("applyDelta without base = (%v, %v), want (false, nil)", ok, err)
 	}
 
@@ -104,7 +104,7 @@ func TestViewApplyDelta(t *testing.T) {
 	*got = nil
 	rows0 := v.rowsWritten.Load()
 
-	ok, err := v.applyDelta("m1", 150, []api.ThreadSnapshot{vsnap("a", "m1", "alpha", api.BusyBusy)}, []string{"b"})
+	ok, err := v.applyDelta("m1", 150, []api.ThreadSnapshot{vsnap("a", "m1", "alpha", api.BusyBusy)}, nil, []string{"b"})
 	if !ok || err != nil {
 		t.Fatalf("applyDelta = (%v, %v)", ok, err)
 	}
@@ -136,7 +136,7 @@ func TestViewApplyDelta(t *testing.T) {
 	// An equal-valued "changed" row (e.g. a formatting-only refetch): row still
 	// written, but NO pair — the eventer must not see a phantom change.
 	*got = nil
-	if ok, err := v.applyDelta("m1", 160, []api.ThreadSnapshot{vsnap("a", "m1", "alpha", api.BusyBusy)}, nil); !ok || err != nil {
+	if ok, err := v.applyDelta("m1", 160, []api.ThreadSnapshot{vsnap("a", "m1", "alpha", api.BusyBusy)}, nil, nil); !ok || err != nil {
 		t.Fatalf("equal delta: (%v, %v)", ok, err)
 	}
 	if len(*got) != 0 {

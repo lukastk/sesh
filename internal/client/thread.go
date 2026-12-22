@@ -159,9 +159,31 @@ func (c *Client) Snapshot(ctx context.Context) (api.MachineSnapshot, error) {
 // Callers use one mode at a time: the mesh sync sends `since` once it holds a
 // cursor, else `etag`.
 func (c *Client) SnapshotConditional(ctx context.Context, etag, since string) (snap api.MachineSnapshot, newETag string, notModified bool, err error) {
+	return c.SnapshotWith(ctx, SnapshotOptions{ETag: etag, Since: since})
+}
+
+// SnapshotOptions selects the conditional form of a GET /v1/snapshot.
+type SnapshotOptions struct {
+	// ETag and Since are the two conditional modes of SnapshotConditional.
+	ETag  string
+	Since string
+	// Partial (with Since) tells a schema-78 daemon that this caller can apply
+	// api.ThreadPatch: a thread it already holds then arrives in snap.Patches as
+	// changed fields only, instead of as a whole row in snap.Threads. Set it
+	// only when the caller merges patches onto the rows the cursor describes.
+	// An older daemon ignores it and sends whole rows.
+	Partial bool
+}
+
+// SnapshotWith is SnapshotConditional with every option spelled out.
+func (c *Client) SnapshotWith(ctx context.Context, o SnapshotOptions) (snap api.MachineSnapshot, newETag string, notModified bool, err error) {
+	etag := o.ETag
 	u := "http://unix/v1/snapshot"
-	if since != "" {
-		u += "?since=" + url.QueryEscape(since)
+	if o.Since != "" {
+		u += "?since=" + url.QueryEscape(o.Since)
+		if o.Partial {
+			u += "&partial=1"
+		}
 	}
 	req, err := c.req(ctx, http.MethodGet, u, nil)
 	if err != nil {

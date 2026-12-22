@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -74,6 +75,16 @@ type liveState struct {
 	// changedGen is the maintainer generation at which this thread's published
 	// snapshot last CHANGED (delta sync, schema 41). Guarded by m.mu.
 	changedGen int64
+	// Field history for partial deltas (schema 78, guarded by m.mu). createdGen
+	// is the generation of this entry's FIRST publish: a cursor older than it
+	// has never seen the thread and gets the full row. fieldGen holds, per
+	// top-level JSON field of the published row, the generation at which that
+	// field's encoded value last changed AFTER the first publish (a field
+	// absent from the map has not changed since createdGen). A field that left
+	// the row (an omitempty value back at zero) keeps its entry: that is how a
+	// later delta knows to say "unset".
+	createdGen int64
+	fieldGen   map[string]int64
 }
 
 type maintainer struct {
@@ -697,6 +708,7 @@ func (m *maintainer) publish(st *liveState, snap api.ThreadSnapshot) {
 	if changed {
 		m.gen++
 		st.changedGen = m.gen
+		m.recordFieldChangesLocked(st, snap)
 		if len(m.tombstones) != 0 {
 			delete(m.tombstones, snap.Thread.ID)
 		}
@@ -720,6 +732,48 @@ func (m *maintainer) publish(st *liveState, snap api.ThreadSnapshot) {
 	}
 }
 
+// recordFieldChangesLocked stamps the current generation on every top-level
+// JSON field whose encoded value differs between the published row and its
+// replacement (caller holds m.mu, and has already bumped m.gen for this
+// change). The comparison is on the ENCODED row because that is what a peer
+// holds and what a patch carries: two values that encode alike are the same
+// field to a peer, and an omitempty field at zero is simply absent.
+//
+// If either row cannot be encoded the history is unusable, so the thread is
+// marked as created now: every cursor older than this change gets the full row.
+func (m *maintainer) recordFieldChangesLocked(st *liveState, next api.ThreadSnapshot) {
+	if st.snap.Thread.ID == "" {
+		st.createdGen = m.gen // first publish: the whole row is new
+		st.fieldGen = nil
+		return
+	}
+	was, errWas := api.ThreadSnapshotFields(st.snap)
+	now, errNow := api.ThreadSnapshotFields(next)
+	if errWas != nil || errNow != nil {
+		log.Printf("maintainer: thread %s: cannot diff the published row by field (%v / %v) — peers get the full row for this change", next.Thread.ID, errWas, errNow)
+		st.createdGen = m.gen
+		st.fieldGen = nil
+		return
+	}
+	for k, v := range now {
+		if old, ok := was[k]; !ok || !bytes.Equal(old, v) {
+			st.stampFieldLocked(k, m.gen)
+		}
+	}
+	for k := range was {
+		if _, ok := now[k]; !ok {
+			st.stampFieldLocked(k, m.gen)
+		}
+	}
+}
+
+func (st *liveState) stampFieldLocked(field string, gen int64) {
+	if st.fieldGen == nil {
+		st.fieldGen = map[string]int64{}
+	}
+	st.fieldGen[field] = gen
+}
+
 // handleSnapshot serves GET /v1/snapshot: a pure read of the maintained live state
 // (no on-demand probe). This is the PEER-FACING surface — what every peer's mesh
 // sync (http directly, ssh via `thread snapshot --json`) re-downloads on change.
@@ -731,16 +785,23 @@ func (m *maintainer) publish(st *liveState, snap api.ThreadSnapshot) {
 //     since it + removed ids + the next cursor — a steady round costs ~100 bytes,
 //     a busy tick costs one row. An invalid/stale/other-boot cursor degrades to
 //     the full payload, never to wrong data.
+//   - `?since=<cursor>&partial=1` (schema 78): the same delta, but a thread the
+//     cursor already covers is sent as a ThreadPatch (the fields that changed
+//     since the cursor) instead of a whole row. Only a client that asks gets
+//     patches: one that does not know them would take a partial row for the
+//     whole record.
 //   - If-None-Match/ETag (cursor-less clients): an unchanged full payload costs
 //     a bodyless 304.
 func (d *Daemon) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if since := r.URL.Query().Get("since"); since != "" {
-		if changed, removed, cur, ok := d.maint.deltaSince(since); ok {
+		partial := r.URL.Query().Get("partial") == "1"
+		if changed, patches, removed, cur, ok := d.maint.deltaSince(since, partial); ok {
 			writeJSON(w, http.StatusOK, api.MachineSnapshot{
 				Schema:          api.SchemaVersion,
 				Machine:         d.cfg.Machine,
 				GeneratedAtUnix: time.Now().Unix(),
 				Threads:         sortedSnapshotThreads(changed),
+				Patches:         patches,
 				Delta:           true,
 				Removed:         removed,
 				Generation:      d.maint.cursor(cur),
@@ -838,33 +899,82 @@ func (m *maintainer) cursor(gen int64) string {
 // correct; serving a wrong delta never is). On ok, changed carries every
 // published row with changedGen > the cursor's gen, removed every id
 // tombstoned after it, and cur the generation the results correspond to.
-func (m *maintainer) deltaSince(cursorStr string) (changed []api.ThreadSnapshot, removed []string, cur int64, ok bool) {
+//
+// With partial, a changed thread that the cursor already covers (first
+// published at or before the cursor's gen) moves from changed to patches: only
+// the fields whose value changed after the cursor. The diff is against the
+// CURSOR, not against the previous publish, so a peer that skipped several
+// changes still gets every field that moved in between. A thread created after
+// the cursor stays a full row in changed.
+func (m *maintainer) deltaSince(cursorStr string, partial bool) (changed []api.ThreadSnapshot, patches []api.ThreadPatch, removed []string, cur int64, ok bool) {
 	epoch, genStr, found := strings.Cut(cursorStr, ":")
 	if !found || epoch != m.epoch {
-		return nil, nil, 0, false
+		return nil, nil, nil, 0, false
 	}
 	gen, err := strconv.ParseInt(genStr, 10, 64)
 	if err != nil {
-		return nil, nil, 0, false
+		return nil, nil, nil, 0, false
 	}
+	// A patch is assembled outside the lock (it encodes the row); under the
+	// lock only the row and the names of its moved fields are copied out.
+	type pending struct {
+		snap  api.ThreadSnapshot
+		moved []string
+	}
+	var toPatch []pending
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	if gen < m.minReliableGen || gen > m.gen {
-		return nil, nil, 0, false
+		m.mu.RUnlock()
+		return nil, nil, nil, 0, false
 	}
 	for _, st := range m.st {
-		if st.snap.Thread.ID == "" {
+		if st.snap.Thread.ID == "" || st.changedGen <= gen {
 			continue
 		}
-		if st.changedGen > gen {
+		if !partial || st.createdGen > gen {
 			changed = append(changed, st.snap)
+			continue
 		}
+		var moved []string
+		for field, fg := range st.fieldGen {
+			if fg > gen {
+				moved = append(moved, field)
+			}
+		}
+		toPatch = append(toPatch, pending{snap: st.snap, moved: moved})
 	}
 	for id, tombGen := range m.tombstones {
 		if tombGen > gen {
 			removed = append(removed, id)
 		}
 	}
+	cur = m.gen
+	m.mu.RUnlock()
 	sort.Strings(removed)
-	return changed, removed, m.gen, true
+
+	for _, p := range toPatch {
+		if len(p.moved) == 0 {
+			continue // the change did not alter the encoded row: nothing for a peer to apply
+		}
+		fields, err := api.ThreadSnapshotFields(p.snap)
+		if err != nil {
+			changed = append(changed, p.snap) // cannot be expressed as a patch: the full row is always correct
+			continue
+		}
+		patch := api.ThreadPatch{ID: p.snap.Thread.ID}
+		sort.Strings(p.moved)
+		for _, field := range p.moved {
+			if v, present := fields[field]; present {
+				if patch.Set == nil {
+					patch.Set = map[string]json.RawMessage{}
+				}
+				patch.Set[field] = v
+			} else {
+				patch.Unset = append(patch.Unset, field)
+			}
+		}
+		patches = append(patches, patch)
+	}
+	sort.Slice(patches, func(i, j int) bool { return patches[i].ID < patches[j].ID })
+	return changed, patches, removed, cur, true
 }

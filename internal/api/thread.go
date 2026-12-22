@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -874,6 +875,80 @@ type MachineSnapshot struct {
 	// Present on every schema-41 response (full or delta); absent from a pre-41
 	// daemon, which is how a syncer knows to stay on the ETag/304 flow.
 	Generation string `json:"generation,omitempty"`
+	// Patches (schema 78) carries the threads that CHANGED since the cursor but
+	// that the client already holds, as changed fields only. Sent only on a delta
+	// the client asked for with `partial=1`; Threads then holds just the rows the
+	// client cannot have (created since the cursor). A thread is in Threads or
+	// in Patches, never both; an id deleted and created again since the cursor is
+	// in Removed and in Threads.
+	Patches []ThreadPatch `json:"patches,omitempty"`
+}
+
+// ThreadPatch is the changed part of one ThreadSnapshot (schema 78): the
+// top-level JSON fields of the row whose value changed since the client's
+// cursor. Set holds each such field that the row now carries, with its new
+// value exactly as the full row encodes it; Unset names each such field the row
+// no longer carries (an `omitempty` field that returned to its zero value). The
+// two lists are what makes "changed to zero" distinct from "not sent": a field
+// in neither is unchanged.
+//
+// A patch only makes sense on top of the row it was computed against. A client
+// that does not hold the row must discard its cursor and fetch the full
+// snapshot: a row is never built from a patch alone.
+type ThreadPatch struct {
+	ID    string                     `json:"id"`
+	Set   map[string]json.RawMessage `json:"set,omitempty"`
+	Unset []string                   `json:"unset,omitempty"`
+}
+
+// ApplyThreadPatch returns base with the patch applied, decoded into a fresh
+// value (nothing is shared with base). It is the inverse of the owner's field
+// diff: applying a delta's patches to the rows the cursor described yields rows
+// that encode byte-identically to the owner's current ones.
+func ApplyThreadPatch(base ThreadSnapshot, p ThreadPatch) (ThreadSnapshot, error) {
+	if p.ID == "" || p.ID != base.ID {
+		return ThreadSnapshot{}, fmt.Errorf("thread patch for %q applied to row %q", p.ID, base.ID)
+	}
+	if _, ok := p.Set["id"]; ok {
+		return ThreadSnapshot{}, fmt.Errorf("thread patch for %q sets the id field", p.ID)
+	}
+	fields, err := ThreadSnapshotFields(base)
+	if err != nil {
+		return ThreadSnapshot{}, err
+	}
+	for _, k := range p.Unset {
+		if k == "id" {
+			return ThreadSnapshot{}, fmt.Errorf("thread patch for %q unsets the id field", p.ID)
+		}
+		delete(fields, k)
+	}
+	for k, v := range p.Set {
+		fields[k] = v
+	}
+	b, err := json.Marshal(fields)
+	if err != nil {
+		return ThreadSnapshot{}, fmt.Errorf("thread patch for %q: %w", p.ID, err)
+	}
+	var out ThreadSnapshot
+	if err := json.Unmarshal(b, &out); err != nil {
+		return ThreadSnapshot{}, fmt.Errorf("thread patch for %q: %w", p.ID, err)
+	}
+	return out, nil
+}
+
+// ThreadSnapshotFields returns a row as its top-level JSON fields: the exact
+// keys and encoded values the wire carries, which is the granularity a
+// ThreadPatch works at.
+func ThreadSnapshotFields(th ThreadSnapshot) (map[string]json.RawMessage, error) {
+	b, err := json.Marshal(th)
+	if err != nil {
+		return nil, fmt.Errorf("thread %q: encode: %w", th.ID, err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return nil, fmt.Errorf("thread %q: decode fields: %w", th.ID, err)
+	}
+	return fields, nil
 }
 
 // MachineView is one machine's slice of the merged mesh view: its threads plus how

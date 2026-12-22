@@ -495,7 +495,15 @@ package api
 // POST /v1/threads/queue/resend delivers it again, or POST /v1/threads/queue/drop with
 // undelivered=true removes it. A daemon restart fails every held paste (text kept) and
 // flags its thread. Additive; browser envelopes are unchanged.
-const SchemaVersion = 77
+// 78: PARTIAL DELTAS (lukastk/sesh#30). GET /v1/snapshot?since=<cursor>&partial=1
+// answers a delta in which a thread the cursor already covers is a ThreadPatch in
+// `patches` (the top-level fields changed since the cursor: `set` with their new
+// values, `unset` for fields the row no longer carries) instead of a whole row in
+// `threads`. Threads created since the cursor still arrive whole, `removed` is
+// unchanged, and so is every cursor rule. Opt-in per request: without partial=1 the
+// response is the schema-41 delta, and a daemon that predates 78 ignores the
+// parameter and sends whole rows. Additive; browser envelopes are unchanged.
+const SchemaVersion = 78
 
 // BrowserAPIVersion is the version of the browser seam: the /v1/browser/* routes and
 // the envelopes, rows and actions they carry (internal/api/browser.go,

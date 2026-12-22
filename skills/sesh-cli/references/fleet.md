@@ -65,7 +65,8 @@ does not need the source repository's design documents.
 
 **"A machine's threads vanished from my TUI."** Almost always that machine is
 *unreachable*, not thread-less: offline machines' threads are hidden by default
-(the TUI's toggle-offline command reveals them, and the footer names the machine). Check `sesh mesh`
+(the TUI's toggle-offline command reveals them; its toggle-machine-status command shows
+the per-machine footer lines, including the OFFLINE line naming the machine). Check `sesh mesh`
 from another machine — the affected box's own view stays green because outbound sync
 keeps working, so diagnose from the OUTSIDE. Then run `sesh doctor` on it and read the
 `api` line: `ok listening on <ip>:<port>` is healthy; `fail … NOT BOUND` means the bind

@@ -73,9 +73,10 @@ routing timeout (~6–15 s) and then fail. So the TUI **hides an OFFLINE machine
 last-known threads by default**, and if you're pointed at one, an owner-routed key
 (enter, archive, hold, stop, rename, tag, set-parent, tickets, …) **refuses instantly**
 with a loud `<machine> is offline …` message instead of freezing — from the command
-palette as well as from a key. The OFFLINE footer line still shows the machine (and how
-many threads are hidden); run **`toggle-offline`** from the palette to reveal/re-hide
-them (e.g. to browse a powered-off machine). Default the reveal on with `[tui]
+palette as well as from a key. The OFFLINE footer line that names the machine (and how
+many threads are hidden) is hidden by default along with the other per-machine status
+lines; **`toggle-machine-status`** shows them. Run **`toggle-offline`** from the palette
+to reveal/re-hide the threads (e.g. to browse a powered-off machine). Default the reveal on with `[tui]
 show_offline = true` or `--show-offline`. Reachability comes from the mesh sync, so it
 can lag a real disconnect by a sync tick or two.
 

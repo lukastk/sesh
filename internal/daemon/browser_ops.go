@@ -14,10 +14,13 @@ package daemon
 // the hub itself, which already fans out or coordinates through its own peers.
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
+	"time"
 
 	"github.com/lukastk/sesh/internal/api"
 )
@@ -25,12 +28,11 @@ import (
 // browserOwnerPosts maps each owner-routed browser POST to the canonical route it
 // forwards to. The request body is api.BrowserRoutedRequest.
 var browserOwnerPosts = map[string]string{
-	"/v1/browser/tickets":             "/v1/tickets",
-	"/v1/browser/tickets/status":      "/v1/tickets/status",
-	"/v1/browser/tickets/set":         "/v1/tickets/set",
-	"/v1/browser/tickets/delete":      "/v1/tickets/delete",
-	"/v1/browser/tickets/send-prompt": "/v1/tickets/send-prompt",
-	"/v1/browser/blobs":               "/v1/blobs",
+	"/v1/browser/tickets":        "/v1/tickets",
+	"/v1/browser/tickets/status": "/v1/tickets/status",
+	"/v1/browser/tickets/set":    "/v1/tickets/set",
+	"/v1/browser/tickets/delete": "/v1/tickets/delete",
+	"/v1/browser/blobs":          "/v1/blobs",
 	// Expands @blob() tokens on the owner, for a caller that sends the text through a
 	// browser send (which delivers text verbatim and never expands tokens itself).
 	"/v1/browser/blobs/expand": "/v1/blobs/expand",
@@ -56,6 +58,9 @@ func (d *Daemon) routesBrowserOps(mux *http.ServeMux) {
 		}
 		mux.HandleFunc("POST "+browserPath, d.browserOwnerPost(canonical, limit))
 	}
+	// The ticket send is registered apart from browserOwnerPosts: it rewrites the body (see browserTicketSendDefaults).
+	mux.HandleFunc("POST /v1/browser/tickets/send-prompt",
+		d.browserOwnerPostWith("/v1/tickets/send-prompt", browserMaxRequestBody, browserTicketSendDefaults(d.send.BrowserRespectTyping)))
 	mux.HandleFunc("GET /v1/browser/tickets/get", d.handleBrowserTicketGet)
 	mux.HandleFunc("GET /v1/browser/tickets/find", d.handleBrowserHubGet("/v1/tickets/find", "id"))
 	mux.HandleFunc("GET /v1/browser/tickets/list-all", d.handleBrowserHubGet("/v1/tickets/list-all", "summary"))
@@ -75,6 +80,13 @@ func (d *Daemon) routesBrowserOps(mux *http.ServeMux) {
 // Machine means this daemon, so a ticket created without one lands here, as the
 // canonical POST /v1/tickets does.
 func (d *Daemon) browserOwnerPost(canonical string, limit int64) http.HandlerFunc {
+	return d.browserOwnerPostWith(canonical, limit, nil)
+}
+
+// browserOwnerPostWith is browserOwnerPost with an optional rewrite of the canonical
+// body before it is forwarded. The rewrite may only fill in what the browser left
+// unset; a rewrite error is a 400 and nothing is forwarded.
+func (d *Daemon) browserOwnerPostWith(canonical string, limit int64, rewrite func(json.RawMessage) (json.RawMessage, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req api.BrowserRoutedRequest
 		if err := decodeBrowserJSONLimit(w, r, &req, limit); err != nil {
@@ -85,6 +97,15 @@ func (d *Daemon) browserOwnerPost(canonical string, limit int64) http.HandlerFun
 			writeError(w, http.StatusBadRequest, "browser request: `request` is required")
 			return
 		}
+		body := req.Request
+		if rewrite != nil {
+			rewritten, err := rewrite(body)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			body = rewritten
+		}
 		owner := req.Machine
 		if owner == "" {
 			owner = d.cfg.Machine
@@ -93,7 +114,38 @@ func (d *Daemon) browserOwnerPost(canonical string, limit int64) http.HandlerFun
 			writeError(w, browserOwnerStatus(err), err.Error())
 			return
 		}
-		d.serveBrowserCanonical(w, r, owner, http.MethodPost, canonical, nil, req.Request)
+		d.serveBrowserCanonical(w, r, owner, http.MethodPost, canonical, nil, body)
+	}
+}
+
+// browserTicketSendDefaults fills the typing policy of a browser-UI ticket send
+// (POST /v1/browser/tickets/send-prompt). The ticket prompt is the user's own
+// message, so it uses the browser quiet window ([send] browser_respect_typing,
+// 0s in the shared config) instead of respect_typing, and it refuses at once
+// (on_typing=skip) rather than holding: a held ticket waits until a dialog is
+// answered or a typist stops, which is the delay the user asked this path to skip.
+// A value the browser sets explicitly is kept. The blocked-dialog guard still
+// applies on the owner, so a send into a dialog is refused, never pasted into it.
+func browserTicketSendDefaults(window time.Duration) func(json.RawMessage) (json.RawMessage, error) {
+	return func(raw json.RawMessage) (json.RawMessage, error) {
+		var req api.SendPromptRequest
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			return nil, fmt.Errorf("browser ticket send-prompt: %w", err)
+		}
+		if req.RespectTypingMs == nil {
+			ms := int(window / time.Millisecond)
+			req.RespectTypingMs = &ms
+		}
+		if req.OnTyping == "" {
+			req.OnTyping = api.OnTypingSkip
+		}
+		out, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 }
 

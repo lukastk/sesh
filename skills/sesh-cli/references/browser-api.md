@@ -34,8 +34,10 @@ The browser seam is deliberately narrower than the daemon's general API:
 - Tickets, directory listing, blobs and machines (schema 68; capabilities
   `browser.tickets-v1`, `browser.fs-list-v1`, `browser.blobs-v1`, `browser.machines-v1`)
   use the same hub policy. `POST /v1/browser/tickets{,/status,/set,/delete,/send-prompt}`
-  and `POST /v1/browser/blobs` take `{machine, request}` and forward `request` unchanged to
-  that fixed canonical route on the owner (empty `machine` = the daemon answering);
+  and `POST /v1/browser/blobs` take `{machine, request}` and forward `request` to
+  that fixed canonical route on the owner (empty `machine` = the daemon answering). The one
+  exception is `/send-prompt`: an unset `respect_typing_ms` becomes `[send] browser_respect_typing`
+  and an unset `on_typing` becomes `skip`, so a browser ticket send is never held;
   `POST /v1/browser/blobs/expand` expands `@blob()` tokens on the owner (browser sends
   deliver text verbatim and never expand them). `GET /v1/browser/tickets/get` and
   `GET /v1/browser/fs/list` take `?machine=`; host commands (schema 74, capability

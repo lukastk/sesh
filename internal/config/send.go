@@ -19,8 +19,9 @@ import (
 //
 // browser_respect_typing applies to POST /v1/browser/threads/action sends, which are
 // the user's own messages typed in a UI (Sesh in Obsidian): the person sending them is
-// the person the guard protects, so they may choose not to wait. Agent, ticket,
-// subscription and scheduled deliveries keep respect_typing. The blocked-dialog guard
+// the person the guard protects, so they may choose not to wait. Ticket sends from the
+// browser use this window too (see daemon browserTicketSendDefaults). Agent, subscription
+// and scheduled deliveries keep respect_typing. The blocked-dialog guard
 // applies to every send regardless.
 //
 // A pane paste is `paste-buffer` then Enter, so text delivered while a human is
